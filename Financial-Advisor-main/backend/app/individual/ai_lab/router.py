@@ -13,7 +13,7 @@ from app.auth.dependencies import get_current_user
 from app.database import get_db
 from app.individual.ai_lab.langgraph_advisor import run_langgraph_advisor
 from app.individual.ai_lab.nlp_engine import parse_financial_text, evaluate_nlp_pipeline
-from app.mcp_server import mcp as mcp_server
+from app.mcp_server import mcp as mcp_server, bind_http_caller_email, reset_http_caller_email
 from app.utils.exceptions import bad_request, forbidden
 
 router = APIRouter(prefix="/ai-lab", tags=["Individual - AI, NLP, LangGraph & MCP Lab"])
@@ -197,7 +197,11 @@ async def call_mcp_tool(
             raise forbidden()
         args["user_email"] = current_user["email"]
 
-    result = await mcp_server.call_tool(body.name, args)
+    ctx_tok = bind_http_caller_email(current_user["email"])
+    try:
+        result = await mcp_server.call_tool(body.name, args)
+    finally:
+        reset_http_caller_email(ctx_tok)
     # Extract text blocks from MCP CallToolResult / sequence
     contents = result.content if hasattr(result, "content") else result
     texts = []

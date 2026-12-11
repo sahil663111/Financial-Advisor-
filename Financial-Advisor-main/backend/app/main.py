@@ -28,6 +28,7 @@ from app.individual.ai_lab.router import router as ai_lab_router
 from app.individual.simulations.router import router as simulations_router
 from app.business.router import router as business_router
 from app.twin.router import router as twin_router
+from app.jarvis.router import router as jarvis_router
 
 
 import asyncio
@@ -103,6 +104,9 @@ app.include_router(business_router, prefix=f"{API_V1}")
 
 # Personal-Business Financial Twin
 app.include_router(twin_router, prefix=f"{API_V1}")
+
+# JARVIS Intelligent System Controller
+app.include_router(jarvis_router, prefix=f"{API_V1}")
 
 
 @app.get("/")

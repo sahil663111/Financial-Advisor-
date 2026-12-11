@@ -6,6 +6,7 @@ Can be run standalone over stdio for Claude Desktop / Cursor / Antigravity:
 and is also queried directly by the in-app MCP Explorer endpoints.
 """
 import asyncio
+from contextvars import ContextVar
 import json
 import os
 from typing import Optional
@@ -92,27 +93,44 @@ from app.individual.ai_lab.nlp_engine import parse_financial_text
 mcp = MCPServer("ai-financial-os-individual")
 
 
+_HTTP_CALLER_EMAIL: ContextVar[Optional[str]] = ContextVar("_HTTP_CALLER_EMAIL", default=None)
+
+
+def bind_http_caller_email(email: Optional[str]):
+    return _HTTP_CALLER_EMAIL.set(email.strip().lower() if email else None)
+
+
+def reset_http_caller_email(token) -> None:
+    _HTTP_CALLER_EMAIL.reset(token)
+
+
 def _get_authorized_mcp_email() -> Optional[str]:
+    http_email = _HTTP_CALLER_EMAIL.get()
+    if http_email:
+        return http_email
     val = os.getenv("MCP_AUTHORIZED_USER_EMAIL", "").strip().lower()
     return val or None
 
 
 async def _resolve_user_id(user_email: Optional[str] = None) -> str:
+    """
+    Fail-closed MCP user resolution:
+    - HTTP API callers bind verified JWT identity via `_HTTP_CALLER_EMAIL` ContextVar.
+    - Standalone stdio callers must configure `MCP_AUTHORIZED_USER_EMAIL` (fail closed otherwise).
+    """
     authorized_email = _get_authorized_mcp_email()
     requested = (user_email or "").strip().lower()
 
-    if authorized_email:
-        if requested and requested != authorized_email:
-            raise PermissionError(
-                f"MCP stdio caller is scoped to '{authorized_email}' and cannot access '{user_email}'."
-            )
-        target_email = authorized_email
-    else:
-        if not requested:
-            raise ValueError(
-                "user_email is required when MCP_AUTHORIZED_USER_EMAIL is not configured."
-            )
-        target_email = requested
+    if not authorized_email:
+        raise PermissionError(
+            "MCP access denied: set MCP_AUTHORIZED_USER_EMAIL for standalone stdio or invoke via authenticated HTTP API."
+        )
+
+    if requested and requested != authorized_email:
+        raise PermissionError(
+            f"MCP caller is scoped to '{authorized_email}' and cannot access '{user_email}'."
+        )
+    target_email = authorized_email
 
     db = get_db()
     if db is None:

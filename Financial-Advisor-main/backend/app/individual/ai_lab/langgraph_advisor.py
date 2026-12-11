@@ -172,7 +172,10 @@ def _extract_twin_query_params(query: str, org_id: str) -> TwinSimulateRequest:
     if m_hire:
         hire_cost = _parse_inr_number(m_hire.group(1), m_hire.group(2))
 
-    m_rev = re.search(r"(-?\d+(?:\.\d+)?)\s*%\s*(?:revenue|sales|income)?\s*(?:drop|fall|decline|dip|shock|cut)", q, re.I)
+    m_rev = (
+        re.search(r"(-?\d+(?:\.\d+)?)\s*%\s*(?:revenue|sales|income)?\s*(?:drop|fall|falls|decline|declines|dip|shock|cut)", q, re.I)
+        or re.search(r"(?:revenue|sales|income)\s+(?:drop|drops|fall|falls|decline|declines|dip|dips|cut|cuts)(?:\s+by|\s+of)?\s*(-?\d+(?:\.\d+)?)\s*%", q, re.I)
+    )
     if m_rev:
         pct = abs(float(m_rev.group(1)))
         revenue_shock_pct = max(-80.0, min(50.0, -pct))
@@ -181,9 +184,16 @@ def _extract_twin_query_params(query: str, org_id: str) -> TwinSimulateRequest:
     if m_delay:
         invoice_delay_extra_days = max(0, min(90, int(m_delay.group(1))))
 
-    m_months = re.search(r"(\d+)\s*months?", q, re.I)
+    _WORD_NUMS = {
+        "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12,
+    }
+    m_months = re.search(r"\b(\d+|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*months?\b", q, re.I)
     if m_months:
-        horizon_months = max(3, min(12, int(m_months.group(1))))
+        raw_m = m_months.group(1).lower()
+        val_m = _WORD_NUMS[raw_m] if raw_m in _WORD_NUMS else int(raw_m)
+        horizon_months = max(3, min(12, val_m))
 
     return TwinSimulateRequest(
         org_id=org_id,
@@ -398,6 +408,8 @@ async def financial_twin_agent(state: AdvisorState) -> dict[str, Any]:
         "safe_withdrawal_recommended": sim["safe_withdrawal_recommended"],
         "safe_withdrawal_max": sim["safe_withdrawal_max"],
         "safety_buffer_required": sim["safety_buffer_required"],
+        "assumptions": sim.get("assumptions", []),
+        "data_completeness": sim.get("data_completeness", {}),
         "goal_impact": sim.get("goal_impact"),
     }
     trace = _record_step(

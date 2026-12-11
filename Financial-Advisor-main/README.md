@@ -468,6 +468,22 @@ The database is MongoDB Atlas. For local development, ensure:
 
 ---
 
+## 🤖 JARVIS Autonomous Financial OS Controller
+
+JARVIS provides voice, text, and local double-clap control over the Financial OS (`Ctrl+J` HUD console, `Ctrl+Shift+Space` push-to-talk), powered by:
+- **LangGraph Supervisor & Typed Tool Registry** (`/api/v1/jarvis`): routes UI control (`ui.navigate`, `ui.set_filter`, `ui.set_date_range`, `ui.show_chart`, `ui.download_report`), personal & business financial reads, existing ML/Twin engines, and proactive alerts.
+- **Human-in-the-Loop Approval Gateway**: stages all financial mutations as immutable SHA-256 digested proposals (`PENDING_APPROVAL`), supports conversational corrections/superseding, atomic compare-and-set decisions, and duplicate prevention.
+- **Local Double-Clap Web Audio DSP**: `AudioWorklet` + `DoubleClapDetector` (crest factor, SNR, decay duration, echo debounce, cooldown, explicit consent, mic off by default).
+
+Documentation in [`docs/jarvis/`](docs/jarvis/ARCHITECTURE.md):
+- [`docs/jarvis/ARCHITECTURE.md`](docs/jarvis/ARCHITECTURE.md)
+- [`docs/jarvis/SETUP.md`](docs/jarvis/SETUP.md)
+- [`docs/jarvis/TOOL_REGISTRY.md`](docs/jarvis/TOOL_REGISTRY.md)
+- [`docs/jarvis/SECURITY.md`](docs/jarvis/SECURITY.md)
+- [`docs/jarvis/VALIDATION.md`](docs/jarvis/VALIDATION.md)
+
+---
+
 ## 🐛 Known Issues & Gotchas
 
 | Issue | Status | Notes |

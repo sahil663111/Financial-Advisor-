@@ -25,10 +25,10 @@ async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
     resolved_anomalies = await db.anomalies.count_documents({"org_id": org_id, "is_resolved": True})
     recon_feedback_count = await db.reconciliation_feedback.count_documents({"org_id": org_id})
     recon_accepted = await db.reconciliation_feedback.count_documents(
-        {"org_id": org_id, "decision": "ACCEPTED"}
+        {"org_id": org_id, "$or": [{"accepted": True}, {"decision": "ACCEPTED"}]}
     )
     recon_rejected = await db.reconciliation_feedback.count_documents(
-        {"org_id": org_id, "decision": "REJECTED"}
+        {"org_id": org_id, "$or": [{"accepted": False}, {"decision": "REJECTED"}]}
     )
     latest_forecast = await db.forecasts.find_one({"org_id": org_id}, sort=[("created_at", -1)])
     forecast_meta = (latest_forecast or {}).get("data", {}).get("model_metadata") or {}
@@ -49,9 +49,9 @@ async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
         if iss and due:
             open_terms.append(max(1.0, float((due - iss).days)))
 
-    paid_delays: list[float] = []
+    paid_delay_records: list[tuple[datetime, float]] = []
     paid_amounts: list[float] = []
-    async for inv in db.biz_invoices.find({"org_id": org_id, "status": "PAID"}).limit(300):
+    async for inv in db.biz_invoices.find({"org_id": org_id, "status": "PAID"}).sort("updated_at", 1).limit(300):
         amt = float(inv.get("total_amount", 0.0) or 0.0)
         if amt > 0:
             paid_amounts.append(amt)
@@ -59,7 +59,10 @@ async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
         payments = inv.get("payments") or []
         paid_dt = _parse_dt(payments[-1].get("payment_date")) if payments else _parse_dt(inv.get("updated_at"))
         if due and paid_dt:
-            paid_delays.append(float((paid_dt - due).days))
+            paid_delay_records.append((paid_dt, float((paid_dt - due).days)))
+
+    paid_delay_records.sort(key=lambda item: item[0])
+    paid_delays = [d for _, d in paid_delay_records]
 
     # Compare recent expenses (30d) vs prior 180d baseline for spending drift
     now = datetime.utcnow()

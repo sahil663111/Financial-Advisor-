@@ -36,8 +36,10 @@ jobs:
           JWT_SECRET: ci-test-jwt-secret-key-min-32-chars-long
         run: pytest tests/ -v
 
-      - name: Run 660-case NLP benchmark
-        run: python scripts/eval_nlp_500.py
+      - name: Run 660-case NLP & 330-case JARVIS benchmarks
+        run: |
+          python scripts/eval_nlp_500.py
+          python scripts/eval_jarvis.py
 
   frontend:
     name: Frontend Tests, Lint, TypeScript & Next Build
@@ -57,11 +59,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run unit tests
-        run: node --test tests/utils.test.mjs
+      - name: Run unit tests (financial utils + JARVIS clap DSP + action dispatcher)
+        run: node --test tests/utils.test.mjs tests/jarvis.test.mjs
 
-      - name: Run ESLint on core lab, security & simulation pages
-        run: npx eslint src/app/individual/ai-lab/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx src/app/layout.tsx
+      - name: Run ESLint on core lab, security, simulations & JARVIS files
+        run: npx eslint src/app/layout.tsx src/contexts/JarvisContext.tsx src/components/jarvis/JarvisOrb.tsx src/components/jarvis/ClapCalibration.tsx src/components/jarvis/JarvisOverlay.tsx src/lib/jarvis/actions.ts src/lib/jarvis/api.ts src/lib/jarvis/audio/clapDetector.ts src/lib/jarvis/audio/providers.ts src/app/individual/ai-lab/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx
 
       - name: TypeScript typecheck
         run: npx tsc --noEmit

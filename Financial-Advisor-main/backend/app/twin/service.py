@@ -335,6 +335,16 @@ async def simulate_financial_twin(
             prop["id"] = str(res.inserted_id)
             prop.pop("_id", None)
 
+    assumptions: list[str] = [
+        f"Simulated {req.horizon_months}-month horizon with proposed owner draw ₹{req.proposed_owner_withdrawal_monthly:,.0f}/mo and hire cost ₹{req.proposed_new_hire_monthly:,.0f}/mo.",
+        f"Applied revenue shock {req.revenue_shock_pct:+.1f}% and +{req.invoice_delay_extra_days} extra collection delay days atop ML avg delay ({ml_avg_delay:.1f}d).",
+        f"Safety cash buffer benchmarked at max(1.5x payroll, 1.25x avg monthly outflow) + 50% tax reserve (₹{safety_buffer:,.0f}).",
+    ]
+    if not monthly_trend and not (biz_forecast.revenue_forecast or []):
+        assumptions.append("No historical business monthly journal trend found; forecasted business inflows/outflows default to ₹0.")
+    if ind_counts["income_records"] == 0 and ind_counts["expense_records"] == 0:
+        assumptions.append("No personal income/expense records found over the last 6 months; personal cashflow defaults to ₹0.")
+
     return {
         "org_id": req.org_id,
         "org_name": org.get("name"),
@@ -347,6 +357,13 @@ async def simulate_financial_twin(
         "business_shortage_month": biz_shortage_month,
         "personal_shortage_month": personal_shortage_month,
         "linked_vs_separate_delta_monthly": round(safe_withdrawal_recommended, 2),
+        "assumptions": assumptions,
+        "data_completeness": {
+            "has_business_cash_history": bool(monthly_trend),
+            "has_personal_income": ind_counts["income_records"] > 0,
+            "has_personal_expenses": ind_counts["expense_records"] > 0,
+            "has_active_goal": goal_doc is not None,
+        },
         "timeline": timeline,
         "goal_impact": goal_impact,
         "evidence_graph": evidence_graph,

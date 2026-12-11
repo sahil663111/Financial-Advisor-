@@ -75,3 +75,31 @@ class FinancialOSUser(HttpUser):
             headers=self.headers,
             name="/api/v1/individual/ai-lab/langgraph/run",
         )
+
+    @task(2)
+    def jarvis_capabilities(self) -> None:
+        if not self.headers:
+            return
+        self.client.get(
+            "/api/v1/jarvis/capabilities",
+            headers=self.headers,
+            name="/api/v1/jarvis/capabilities",
+        )
+
+    @task(2)
+    def jarvis_command_summary(self) -> None:
+        if not self.headers:
+            return
+        self.client.post(
+            "/api/v1/jarvis/commands",
+            json={
+                "text": "How much did I spend this month?",
+                "frontend_context": {
+                    "page_key": "individual_dashboard",
+                    "current_path": "/individual/dashboard",
+                    "filters": {},
+                },
+            },
+            headers=self.headers,
+            name="/api/v1/jarvis/commands",
+        )

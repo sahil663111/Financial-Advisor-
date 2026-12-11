@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { expenses as expensesApi } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, formatDate, CATEGORY_EMOJI, CATEGORY_COLORS } from '@/lib/utils';
 import type { Expense, ExpenseListResponse } from '@/types';
 import { Plus, Search, Trash2, Edit3, AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
@@ -114,12 +115,23 @@ function ExpenseForm({ expense, onSave, onCancel }: {
 }
 
 export default function ExpensesPage() {
+  const { registerPageAdapter, setFrontendFilters } = useJarvis();
   const [data, setData] = useState<ExpenseListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [editExpense, setEditExpense] = useState<Expense | null>(null);
-  const [search, setSearch] = useState('');
-  const [category, setCategory] = useState('');
+  const [search, setSearch] = useState(() =>
+    typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('search') || '') : '',
+  );
+  const [category, setCategory] = useState(() =>
+    typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('category') || '') : '',
+  );
+  const [startDate, setStartDate] = useState(() =>
+    typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('start_date') || '') : '',
+  );
+  const [endDate, setEndDate] = useState(() =>
+    typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('end_date') || '') : '',
+  );
   const [page, setPage] = useState(1);
 
   const load = useCallback(async () => {
@@ -128,13 +140,46 @@ export default function ExpensesPage() {
       const params: any = { page, limit: 20 };
       if (search) params.search = search;
       if (category) params.category = category;
+      if (startDate) params.start_date = new Date(startDate).toISOString();
+      if (endDate) params.end_date = new Date(`${endDate}T23:59:59`).toISOString();
       const result: any = await expensesApi.list(params);
       setData(result);
     } catch {}
     setLoading(false);
-  }, [page, search, category]);
+  }, [page, search, category, startDate, endDate]);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    setFrontendFilters({
+      ...(category ? { category } : {}),
+      ...(search ? { search } : {}),
+      ...(startDate ? { start_date: startDate } : {}),
+      ...(endDate ? { end_date: endDate } : {}),
+    });
+  }, [category, search, startDate, endDate, setFrontendFilters]);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'expenses',
+      applyFilter: (f) => {
+        if (typeof f.category === 'string') setCategory(f.category.toUpperCase());
+        if (typeof f.search === 'string') setSearch(f.search);
+        if (typeof f.start_date === 'string') setStartDate(f.start_date.slice(0, 10));
+        if (typeof f.end_date === 'string') setEndDate(f.end_date.slice(0, 10));
+        setPage(1);
+        return true;
+      },
+      openModal: (modalId) => {
+        if (modalId === 'add_expense') {
+          setShowForm(true);
+          return true;
+        }
+        return false;
+      },
+      refresh: load,
+    });
+  }, [registerPageAdapter, load]);
 
   const handleCreate = async (formData: any) => {
     await expensesApi.create(formData);
@@ -192,10 +237,24 @@ export default function ExpensesPage() {
             onChange={e => { setSearch(e.target.value); setPage(1); }}
           />
         </div>
-        <select className="select w-full sm:w-48" value={category} onChange={e => { setCategory(e.target.value); setPage(1); }}>
+        <select className="select w-full sm:w-44" value={category} onChange={e => { setCategory(e.target.value); setPage(1); }}>
           <option value="">All Categories</option>
           {CATEGORIES.map(c => <option key={c} value={c}>{CATEGORY_EMOJI[c]} {c}</option>)}
         </select>
+        <input
+          type="date"
+          aria-label="Filter start date"
+          className="input w-full sm:w-36"
+          value={startDate}
+          onChange={e => { setStartDate(e.target.value); setPage(1); }}
+        />
+        <input
+          type="date"
+          aria-label="Filter end date"
+          className="input w-full sm:w-36"
+          value={endDate}
+          onChange={e => { setEndDate(e.target.value); setPage(1); }}
+        />
       </div>
 
       {/* Table */}

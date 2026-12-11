@@ -85,6 +85,11 @@ class TestAuditFixesV2(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_stdio_authorized_email_scoping(self):
         user = self._register_and_login("scoped_mcp@example.com")
+        # Fail closed when MCP_AUTHORIZED_USER_EMAIL is unset in standalone mode
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MCP_AUTHORIZED_USER_EMAIL", None)
+            with self.assertRaises(PermissionError):
+                await _resolve_user_id("scoped_mcp@example.com")
         with patch.dict(os.environ, {"MCP_AUTHORIZED_USER_EMAIL": "scoped_mcp@example.com"}):
             uid = await _resolve_user_id(None)
             self.assertEqual(uid, user["user"]["id"])

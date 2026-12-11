@@ -2,6 +2,8 @@ import type { Metadata } from 'next';
 import './globals.css';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { ThemeProvider } from '@/contexts/ThemeContext';
+import { JarvisProvider } from '@/contexts/JarvisContext';
+import JarvisOverlay from '@/components/jarvis/JarvisOverlay';
 
 export const metadata: Metadata = {
   title: 'AI Financial OS — Personal & Business Finance Advisor',
@@ -16,7 +18,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="font-sans antialiased">
         <ThemeProvider>
           <AuthProvider>
-            {children}
+            <JarvisProvider>
+              {children}
+              <JarvisOverlay />
+            </JarvisProvider>
           </AuthProvider>
         </ThemeProvider>
       </body>

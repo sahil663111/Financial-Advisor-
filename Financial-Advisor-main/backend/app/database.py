@@ -239,6 +239,20 @@ async def create_indexes():
     await db.net_worth_items.create_index([("user_id", 1), ("item_type", 1)])
     await db.simulation_scenarios.create_index([("user_id", 1), ("created_at", -1)])
 
+    # ── JARVIS Intelligent Controller & Memory ─────────────────────────────────
+    await db.jarvis_threads.create_index([("user_id", 1), ("updated_at", -1)])
+    await db.jarvis_messages.create_index([("user_id", 1), ("thread_id", 1), ("created_at", 1)])
+    await db.jarvis_runs.create_index("run_id", unique=True)
+    await db.jarvis_runs.create_index([("user_id", 1), ("created_at", -1)])
+    await db.jarvis_events.create_index([("run_id", 1), ("seq", 1)], unique=True)
+    await db.jarvis_approvals.create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
+    await db.jarvis_preferences.create_index("user_id", unique=True)
+    await db.jarvis_alert_rules.create_index([("user_id", 1), ("enabled", 1)])
+    await db.jarvis_action_receipts.create_index([("user_id", 1), ("run_id", 1), ("created_at", -1)])
+    await db.jarvis_idempotency.create_index([("user_id", 1), ("idempotency_key", 1)])
+    await db.jarvis_idempotency.create_index([("user_id", 1), ("fingerprint", 1), ("created_at", -1)])
+    await db.jarvis_devices.create_index([("user_id", 1), ("status", 1)])
+
     print("📑 MongoDB indexes created")
 
 

@@ -4,6 +4,7 @@ import { useEffect, useState, useRef } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
+import { useJarvis } from '@/contexts/JarvisContext';
 import {
   LayoutDashboard, TrendingUp, Receipt, Users, Building2,
   Briefcase, FileText, ShoppingCart, BarChart3, Bot, LogOut,
@@ -209,6 +210,7 @@ const BUSINESS_NAV = [
 
 export default function BusinessLayout({ children }: { children: React.ReactNode }) {
   const { user, loading, logout } = useAuth();
+  const { setActiveOrgId } = useJarvis();
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -218,14 +220,18 @@ export default function BusinessLayout({ children }: { children: React.ReactNode
     if (!loading && !user) router.replace('/login');
   }, [user, loading, router]);
 
-  // Resolve org for notifications
+  // Resolve org for notifications & sync with JARVIS context
   useEffect(() => {
     if (user) {
       orgApi.listOrganizations().then((orgs: any) => {
-        if (orgs?.length) setOrgId(orgs[0].id || orgs[0]._id);
+        if (orgs?.length) {
+          const resolved = orgs[0].id || orgs[0]._id;
+          setOrgId(resolved);
+          setActiveOrgId(resolved);
+        }
       }).catch(() => {});
     }
-  }, [user]);
+  }, [user, setActiveOrgId]);
 
   if (loading || !user) return <div className="min-h-screen bg-slate-950" />;
 
