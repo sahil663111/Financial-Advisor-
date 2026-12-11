@@ -1,2 +1,7 @@
 psutil>=6.0.0
 httpx>=0.27.2
+keyring>=25.0.0
+# Optional audio wake & system tray UI on Windows desktop:
+# sounddevice>=0.4.6
+# pystray>=0.19.5
+# pillow>=10.3.0

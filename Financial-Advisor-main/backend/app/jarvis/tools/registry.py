@@ -67,6 +67,16 @@ class UIShowChartArgs(BaseModel):
 class UIHighlightArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target_id: str = Field(..., min_length=1, max_length=80)
+    page_key: Optional[str] = Field(default=None, max_length=60)
+
+
+class PreferenceUpdateArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verbosity: Optional[Literal["CONCISE", "BALANCED", "DETAILED"]] = None
+    tone_style: Optional[Literal["WARM", "FORMAL", "DIRECT"]] = None
+    preferred_name: Optional[str] = Field(default=None, max_length=60)
+    quiet_mode: Optional[bool] = None
+    tts_enabled: Optional[bool] = None
 
 
 class UISetThemeArgs(BaseModel):
@@ -331,8 +341,48 @@ async def _handle_ui_show_chart(args: UIShowChartArgs, user: dict, org_id: Optio
 
 
 async def _handle_ui_highlight(args: UIHighlightArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
-    action = _new_action("ui.highlight", {"target_id": args.target_id}, requires_ack=False)
+    params: dict[str, Any] = {"target_id": args.target_id}
+    if args.page_key:
+        params["page_key"] = args.page_key
+    action = _new_action("ui.highlight", params, requires_ack=True)
     return {"status": "SUCCEEDED", "target_id": args.target_id, "ui_actions": [action], "summary": f"Highlighted {args.target_id}"}
+
+
+async def _handle_ui_disarm_mic(args: EmptyArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+    action = _new_action("ui.disarm_mic", {}, requires_ack=True)
+    return {"status": "SUCCEEDED", "ui_actions": [action], "summary": "Microphone capture disabled. Standby wake is now off."}
+
+
+async def _handle_system_capabilities_summary(args: EmptyArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+    from app.jarvis.capabilities import build_capabilities_manifest
+    manifest = await build_capabilities_manifest(user, db)
+    acct = user.get("account_type", "INDIVIDUAL")
+    llm_ok = manifest["llm_planner"]["status"] == "AVAILABLE"
+    desk_ok = manifest["desktop_companion"]["status"] == "AVAILABLE"
+    rt_ok = manifest["voice_providers"]["openai_realtime"]["status"] == "AVAILABLE"
+    tools_count = len(manifest.get("tools", []))
+    summary = (
+        f"I currently have {tools_count} validated tools ready for your {acct} workspace: "
+        "natural dialogue and financial advice, expense/budget/subscription/goal tracking (always asking confirmation before saving), "
+        "safe screen navigation and filtering, Financial Twin & FIRE simulations, "
+        f"business CFO reports & ML invoice delay risk{' (LLM planner active)' if llm_ok else ' (running in local deterministic mode)'}. "
+        f"Desktop companion is {'paired and online' if desk_ok else 'currently offline'}; realtime OpenAI voice is {'configured' if rt_ok else 'unconfigured (using browser/text mode)'}."
+    )
+    return {"status": "SUCCEEDED", "manifest": manifest, "summary": summary}
+
+
+async def _handle_preference_update(args: PreferenceUpdateArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+    from app.jarvis.persistence import get_user_preferences, upsert_user_preferences
+    updates = {k: v for k, v in args.model_dump().items() if v is not None}
+    current = await get_user_preferences(user["_id"], db)
+    current.update(updates)
+    saved = await upsert_user_preferences(user["_id"], current, db)
+    return {
+        "status": "SUCCEEDED",
+        "updated_fields": list(updates.keys()),
+        "preferences": saved,
+        "summary": f"Saved your preference ({', '.join(f'{k}={v}' for k, v in updates.items())}). You can change or reset this anytime in Voice & Diag.",
+    }
 
 
 async def _handle_ui_set_theme(args: UISetThemeArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
@@ -629,6 +679,7 @@ async def _handle_twin_simulate(args: TwinSimulateArgs, user: dict, org_id: Opti
     sim = await simulate_financial_twin(user["_id"], req, db)
     return {
         "status": "SUCCEEDED",
+        "scenario_params": req.model_dump(),
         **sim,
         "summary": sim.get("verdict_summary", f"Twin verdict: {sim.get('verdict')}"),
     }
@@ -801,6 +852,7 @@ async def _handle_alert_commit(args: AlertCreateArgs, user: dict, org_id: Option
 
 
 async def _handle_desktop_open_app(args: DesktopOpenAppArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+    now = datetime.utcnow()
     device = await db.jarvis_devices.find_one({"user_id": user["_id"], "status": "PAIRED"}, sort=[("last_seen_at", -1)])
     if not device:
         return {
@@ -811,13 +863,39 @@ async def _handle_desktop_open_app(args: DesktopOpenAppArgs, user: dict, org_id:
                 f"Start `desktop-agent` locally and pair it first to launch '{args.app_id}'."
             ),
         }
-    action = _new_action("desktop.open_app", {"app_id": args.app_id, "device_id": str(device["_id"])})
+    last_seen = device.get("last_seen_at")
+    is_live = isinstance(last_seen, datetime) and (now - last_seen).total_seconds() <= 90
+    if not is_live:
+        return {
+            "status": "UNAVAILABLE",
+            "capability_status": CapabilityStatus.OFFLINE.value,
+            "device_id": str(device["_id"]),
+            "summary": (
+                f"Paired device '{device.get('device_name')}' is currently offline (no recent heartbeat). "
+                f"Open your local desktop-agent tray companion before launching '{args.app_id}'."
+            ),
+        }
+    job_doc = {
+        "job_id": f"job_{uuid.uuid4().hex[:12]}",
+        "user_id": user["_id"],
+        "device_id": str(device["_id"]),
+        "capability": "desktop.open_app",
+        "arguments": {"app_id": args.app_id},
+        "status": "QUEUED",
+        "created_at": now,
+        "expires_at": now + timedelta(seconds=60),
+        "claimed_at": None,
+        "completed_at": None,
+        "result": None,
+        "error": None,
+    }
+    await db.jarvis_desktop_jobs.insert_one(job_doc)
     return {
-        "status": "DISPATCHED_TO_DEVICE",
+        "status": "QUEUED",
+        "job_id": job_doc["job_id"],
         "device_id": str(device["_id"]),
         "app_id": args.app_id,
-        "ui_actions": [action],
-        "summary": f"Queued allowlisted desktop command to open '{args.app_id}' on paired device '{device.get('device_name')}'.",
+        "summary": f"Queued allowlisted '{args.app_id}' launch for active device '{device.get('device_name')}'. Waiting for desktop companion receipt.",
     }
 
 
@@ -923,10 +1001,48 @@ def _build_registry() -> dict[str, RegisteredTool]:
                 description="Highlight a semantic target section on screen.",
                 risk_class=RiskClass.UI_ONLY,
                 default_policy=ExecutionPolicy.AUTO,
+                requires_frontend_ack=True,
                 input_schema=UIHighlightArgs.model_json_schema(),
             ),
             UIHighlightArgs,
             _handle_ui_highlight,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="ui.disarm_mic",
+                category="ui",
+                description="Fully disarm browser microphone capture and standby wake monitoring.",
+                risk_class=RiskClass.UI_ONLY,
+                default_policy=ExecutionPolicy.AUTO,
+                requires_frontend_ack=True,
+                input_schema=EmptyArgs.model_json_schema(),
+            ),
+            EmptyArgs,
+            _handle_ui_disarm_mic,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="system.capabilities_summary",
+                category="system",
+                description="Inspect actual runtime capabilities enabled for the authenticated user and device.",
+                risk_class=RiskClass.READ,
+                default_policy=ExecutionPolicy.AUTO,
+                input_schema=EmptyArgs.model_json_schema(),
+            ),
+            EmptyArgs,
+            _handle_system_capabilities_summary,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="preference.update",
+                category="system",
+                description="Update explicit assistant conversation style, verbosity, or preferred name.",
+                risk_class=RiskClass.ROUTINE_MUTATION,
+                default_policy=ExecutionPolicy.AUTO,
+                input_schema=PreferenceUpdateArgs.model_json_schema(),
+            ),
+            PreferenceUpdateArgs,
+            _handle_preference_update,
         ),
         RegisteredTool(
             ToolSpec(

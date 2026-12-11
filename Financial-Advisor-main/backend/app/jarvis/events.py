@@ -89,6 +89,21 @@ async def emit_run_event(
     return event
 
 
+async def emit_user_alert(user_id: str, alert_payload: dict[str, Any]) -> None:
+    """Push a background proactive worker alert to active user SSE/WS subscribers."""
+    event = {
+        "version": 1,
+        "type": "alert.triggered",
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "payload": alert_payload,
+    }
+    for q in list(_USER_SUBSCRIBERS.get(user_id, ())):
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+
 async def replay_run_events(run_id: str, user_id: str, since_seq: int, db) -> list[dict[str, Any]]:
     cursor = db.jarvis_events.find(
         {"run_id": run_id, "user_id": user_id, "seq": {"$gt": since_seq}}

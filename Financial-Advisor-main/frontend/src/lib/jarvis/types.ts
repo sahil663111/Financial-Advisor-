@@ -1,9 +1,12 @@
 export type JarvisRuntimeState =
   | 'DISABLED'
   | 'STANDBY'
-  | 'ARMED_IN_BROWSER'
-  | 'PAUSED_BY_BROWSER'
+  | 'ARMING'
+  | 'ARMED'
+  | 'PAUSED'
   | 'FIRST_CLAP'
+  | 'ACTIVATING'
+  | 'GREETING'
   | 'LISTENING'
   | 'TRANSCRIBING'
   | 'THINKING'
@@ -12,6 +15,39 @@ export type JarvisRuntimeState =
   | 'SPEAKING'
   | 'ERROR'
   | 'OFFLINE';
+
+export interface AudioDiagnosticsSnapshot {
+  deviceId: string | null;
+  deviceLabel: string;
+  trackState: 'none' | 'live' | 'ended';
+  trackMuted: boolean;
+  sampleRate: number;
+  contextState: 'none' | 'suspended' | 'running' | 'closed' | 'interrupted';
+  captureMode: 'none' | 'worklet' | 'analyser';
+  appliedConstraints: Record<string, unknown>;
+  frameCount: number;
+  framesPerSec: number;
+  msSinceLastFrame: number | null;
+  rms: number;
+  peak: number;
+  noiseFloor: number;
+  snrDb: number;
+  crestFactor: number;
+  gated: boolean;
+  inCooldown: boolean;
+  lastRejectionReason: string | null;
+  lastWakeTimestamp: string | null;
+  lastWakeSource: string | null;
+  sttSupported: boolean;
+  wakeWordStatus: string;
+  permission: 'unknown' | 'granted' | 'denied' | 'unsupported';
+  lastError: string | null;
+}
+
+export interface AudioInputDeviceInfo {
+  deviceId: string;
+  label: string;
+}
 
 export interface FrontendContextEnvelope {
   version: number;
@@ -78,12 +114,19 @@ export interface JarvisRunResponse {
   run_id: string;
   user_id: string;
   thread_id: string;
+  mode?: string;
   status: string;
   intent: string;
+  assistant_message?: string;
   step_results: JarvisStepResult[];
   ui_actions: UIActionDirective[];
   pending_approvals: ApprovalProposal[];
   charts: JarvisChartSpec[];
+  evidence?: Array<Record<string, unknown>>;
+  next_turn?: {
+    listen_after_speech?: boolean;
+    expecting?: string;
+  };
   final_response: string;
   spoken_summary: string;
   duration_ms: number;
@@ -108,6 +151,13 @@ export interface JarvisPreferences {
   consent_mic_background: boolean;
   preferred_date_range: string;
   preferred_report_format: 'csv' | 'pdf' | 'excel';
+  preferred_name?: string | null;
+  tone_style?: 'WARM' | 'FORMAL' | 'DIRECT';
+  inactivity_timeout_sec?: number;
+  clap_echo_cancellation?: boolean;
+  clap_auto_gain?: boolean;
+  clap_noise_suppression?: boolean;
+  preferred_mic_device_id?: string | null;
 }
 
 export interface JarvisEventRecord {
@@ -127,6 +177,7 @@ export interface ProactiveAlert {
   title: string;
   message: string;
   deterministic?: boolean;
+  quiet_hours_suppressed?: boolean;
 }
 
 export interface JarvisMessage {

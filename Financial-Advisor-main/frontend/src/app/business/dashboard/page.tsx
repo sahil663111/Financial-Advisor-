@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { businessOrg as orgApi, businessFinance, businessSales, businessPayroll, businessML, businessAI } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR } from '@/lib/utils';
 import {
   TrendingUp, TrendingDown, Users, FileText,
@@ -49,6 +50,7 @@ const CFTooltip = ({ active, payload, label }: any) => {
 };
 
 export default function BusinessDashboardPage() {
+  const { registerPageAdapter } = useJarvis();
   const [orgId, setOrgId]         = useState<string | null>(null);
   const [orgName, setOrgName]     = useState('Your Business');
   const [summary, setSummary]     = useState<any>(null);
@@ -85,6 +87,15 @@ export default function BusinessDashboardPage() {
   };
 
   useEffect(() => { if (orgId) load(orgId); }, [orgId]);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'business_dashboard',
+      supportedActions: ['refresh', 'getContext'],
+      refresh: async () => { if (orgId) await load(orgId); },
+      getContext: () => ({ page_key: 'business_dashboard', org_id: orgId, org_name: orgName }),
+    });
+  }, [registerPageAdapter, orgId, orgName]);
 
   // No org yet
   if (!orgId && !loading) return (

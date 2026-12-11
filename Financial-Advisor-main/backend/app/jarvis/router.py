@@ -9,7 +9,7 @@ import json
 import secrets
 from typing import Optional
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
 from app.auth.dependencies import get_current_user
@@ -42,6 +42,7 @@ from app.jarvis.schemas import (
     AlertRuleRequest,
     ApprovalDecisionRequest,
     CommandRequest,
+    DesktopJobResultRequest,
     DevicePairCompleteRequest,
     PreferencesRequest,
     ThreadCreateRequest,
@@ -150,11 +151,24 @@ async def stream_user_events(
 
 @router.websocket("/ws")
 async def jarvis_websocket(websocket: WebSocket, token: Optional[str] = Query(default=None)):
-    """Authenticated WebSocket channel for real-time JARVIS events & commands."""
+    """Authenticated WebSocket channel for real-time JARVIS events & first-message auth handshake."""
     db = get_db()
-    auth_token = token or websocket.headers.get("X-Access-Token") or ""
+    auth_token = websocket.headers.get("X-Access-Token") or ""
     if not auth_token and websocket.headers.get("Authorization", "").startswith("Bearer "):
         auth_token = websocket.headers["Authorization"][7:]
+    if not auth_token and token:
+        auth_token = token
+
+    await websocket.accept()
+    if not auth_token:
+        try:
+            first_raw = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+            first_msg = json.loads(first_raw)
+            if isinstance(first_msg, dict) and first_msg.get("type") == "auth":
+                auth_token = str(first_msg.get("token") or "")
+        except Exception:
+            await websocket.close(code=4401)
+            return
 
     payload = decode_token(auth_token) if auth_token else None
     if not payload or payload.get("type") != "access" or not payload.get("sub"):
@@ -169,7 +183,6 @@ async def jarvis_websocket(websocket: WebSocket, token: Optional[str] = Query(de
             await websocket.close(code=4401)
             return
 
-    await websocket.accept()
     q = subscribe_user(user_id)
     try:
         await websocket.send_json({"type": "ws.connected", "user_id": user_id})
@@ -289,6 +302,8 @@ async def decide_approval(
         note=body.note,
         edited_arguments=body.edited_arguments,
         db=db,
+        expected_version=body.expected_version,
+        expected_digest=body.expected_digest,
     )
 
     if body.decision == "REJECT":
@@ -461,7 +476,7 @@ async def create_voice_session(
     provider: str = Query("browser", pattern="^(browser|openai_realtime)$"),
     current_user: dict = Depends(get_current_user),
 ):
-    return issue_voice_session_info(provider)
+    return await issue_voice_session_info(provider)
 
 
 # ── Optional Windows Desktop Companion Pairing ────────────────────────────────
@@ -548,3 +563,98 @@ async def revoke_device(
     if res.matched_count == 0:
         raise not_found("Paired device")
     return {"revoked": True, "device_id": device_id}
+
+
+async def _authenticate_device(device_id: str, x_device_token: Optional[str], db) -> dict:
+    if not ObjectId.is_valid(device_id) or not x_device_token:
+        raise forbidden()
+    dev = await db.jarvis_devices.find_one({"_id": ObjectId(device_id)})
+    if not dev or dev.get("status") != "PAIRED":
+        raise forbidden()
+    expected = dev.get("secret_hash")
+    actual = hashlib.sha256(x_device_token.encode()).hexdigest()
+    if not secrets.compare_digest(str(expected or ""), actual):
+        raise forbidden()
+    return dev
+
+
+@router.post("/devices/{device_id}/heartbeat")
+async def device_heartbeat(
+    device_id: str,
+    x_device_token: Optional[str] = Header(default=None),
+    db=Depends(get_db),
+):
+    dev = await _authenticate_device(device_id, x_device_token, db)
+    now = datetime.utcnow()
+    await db.jarvis_devices.update_one(
+        {"_id": dev["_id"]},
+        {"$set": {"last_seen_at": now}},
+    )
+    return {"alive": True, "device_id": device_id, "server_time": now.isoformat() + "Z"}
+
+
+@router.get("/devices/{device_id}/commands/next")
+async def poll_next_device_command(
+    device_id: str,
+    x_device_token: Optional[str] = Header(default=None),
+    db=Depends(get_db),
+):
+    dev = await _authenticate_device(device_id, x_device_token, db)
+    now = datetime.utcnow()
+    # Expire old unclaimed jobs cleanly
+    await db.jarvis_desktop_jobs.update_many(
+        {"device_id": device_id, "status": "QUEUED", "expires_at": {"$lt": now}},
+        {"$set": {"status": "EXPIRED"}},
+    )
+    claimed = await db.jarvis_desktop_jobs.find_one_and_update(
+        {
+            "device_id": device_id,
+            "user_id": dev["user_id"],
+            "status": "QUEUED",
+            "expires_at": {"$gte": now},
+            "capability": {"$in": dev.get("allowed_capabilities") or []},
+        },
+        {"$set": {"status": "CLAIMED", "claimed_at": now}},
+        return_document=True,
+    )
+    if not claimed:
+        return {"job": None}
+    claimed.pop("_id", None)
+    return {"job": claimed}
+
+
+@router.post("/devices/{device_id}/commands/{job_id}/result")
+async def post_device_command_result(
+    device_id: str,
+    job_id: str,
+    body: DesktopJobResultRequest,
+    x_device_token: Optional[str] = Header(default=None),
+    db=Depends(get_db),
+):
+    dev = await _authenticate_device(device_id, x_device_token, db)
+    status_val = body.status
+    now = datetime.utcnow()
+    updated = await db.jarvis_desktop_jobs.find_one_and_update(
+        {"job_id": job_id, "device_id": device_id, "user_id": dev["user_id"], "status": "CLAIMED"},
+        {
+            "$set": {
+                "status": status_val,
+                "completed_at": now,
+                "result": body.output,
+                "error": body.error,
+            }
+        },
+        return_document=True,
+    )
+    if not updated:
+        raise not_found("Claimed desktop job")
+    await record_redacted_audit(
+        user_id=dev["user_id"],
+        org_id=None,
+        run_id=job_id,
+        tool_name=updated["capability"],
+        outcome=status_val,
+        detail=str(body.error or body.output or status_val)[:300],
+        db=db,
+    )
+    return {"recorded": True, "job_id": job_id, "status": status_val}

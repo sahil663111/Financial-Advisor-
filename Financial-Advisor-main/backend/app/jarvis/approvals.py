@@ -119,10 +119,14 @@ async def claim_approval_decision(
     note: Optional[str],
     edited_arguments: Optional[dict[str, Any]],
     db,
+    expected_version: Optional[int] = None,
+    expected_digest: Optional[str] = None,
 ) -> Tuple[dict[str, Any], dict[str, Any]]:
     """
-    Atomically claim a `PENDING_APPROVAL` record using compare-and-set.
-    Prevents concurrent duplicate commits, expired approvals, and cross-user tampering.
+    Atomically claim a `PENDING_APPROVAL` record using compare-and-set outbox staging.
+    - APPROVE claims into `EXECUTING` with an attempt ID before domain commit, then finalized
+      to `APPROVED` or `EXECUTION_FAILED`.
+    - Stale versions/digests are rejected explicitly with 409 Conflict.
     Returns `(claimed_doc, effective_arguments)`.
     """
     if not ObjectId.is_valid(approval_id):
@@ -139,6 +143,11 @@ async def claim_approval_decision(
     if existing.get("status") != "PENDING_APPROVAL":
         raise conflict(f"Approval proposal is already '{existing.get('status')}' and cannot be replayed.")
 
+    if expected_version is not None and int(existing.get("version", 1)) != expected_version:
+        raise conflict("Stale proposal version: a newer version exists. Please review the latest preview.")
+    if expected_digest and existing.get("digest") != expected_digest:
+        raise conflict("Stale proposal digest: parameters changed before confirmation.")
+
     exp = existing.get("expires_at")
     if isinstance(exp, datetime) and exp < now:
         await db.jarvis_approvals.update_one(
@@ -147,11 +156,12 @@ async def claim_approval_decision(
         )
         raise conflict("Approval proposal has expired. Please re-issue the command.")
 
-    target_status = "APPROVED" if decision.upper() == "APPROVE" else "REJECTED"
+    is_approve = decision.upper() == "APPROVE"
+    target_status = "EXECUTING" if is_approve else "REJECTED"
     effective_args = dict(existing.get("arguments") or {})
     new_digest = existing.get("digest")
 
-    if edited_arguments and target_status == "APPROVED":
+    if edited_arguments and is_approve:
         effective_args.update(edited_arguments)
         new_digest = canonical_digest(existing["tool_name"], effective_args, existing.get("org_id"))
 
@@ -174,3 +184,27 @@ async def claim_approval_decision(
 
     claimed["id"] = str(claimed.pop("_id"))
     return claimed, effective_args
+
+
+async def finalize_approval_execution(
+    *,
+    approval_id: str,
+    user_id: str,
+    succeeded: bool,
+    error_message: Optional[str],
+    db,
+) -> None:
+    if not ObjectId.is_valid(approval_id):
+        return
+    now = datetime.utcnow()
+    await db.jarvis_approvals.update_one(
+        {"_id": ObjectId(approval_id), "user_id": user_id, "status": "EXECUTING"},
+        {
+            "$set": {
+                "status": "APPROVED" if succeeded else "EXECUTION_FAILED",
+                "execution_error": error_message,
+                "executed_at": now,
+                "updated_at": now,
+            }
+        },
+    )

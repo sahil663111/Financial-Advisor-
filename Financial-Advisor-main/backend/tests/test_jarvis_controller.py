@@ -31,7 +31,7 @@ import app.database as database_mod
 from app.database import get_db
 from app.auth.service import _FAILED_LOGINS
 from app.main import app
-from app.jarvis.alerts import evaluate_rule
+from app.jarvis.alerts import evaluate_rule, run_proactive_worker_tick
 from app.jarvis.tools.registry import get_tool
 
 
@@ -430,8 +430,6 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(can.json()["status"], "CANCELLED")
 
         # Rule deduplication & toggle test
-        rule_doc = await self.db.jarvis_alert_rules.find_one({"_id": ObjectId(rule_id)})
-        # Even if not triggered on empty org, check snooze/patch works
         patch_res = self.client.patch(f"/api/v1/jarvis/alerts/{rule_id}", json={"enabled": False}, headers=headers)
         self.assertEqual(patch_res.status_code, 200)
         self.assertFalse(patch_res.json()["enabled"])
@@ -445,7 +443,7 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         ).json()
         self.assertEqual(desk_cmd["step_results"][0]["result"]["status"], "UNAVAILABLE")
 
-        # Device pairing start & complete & revoke
+        # Device pairing start & complete & durable poll/receipt lifecycle
         pair_start = self.client.post("/api/v1/jarvis/devices/pair/start", headers=headers).json()
         pair_ok = self.client.post(
             "/api/v1/jarvis/devices/pair/complete",
@@ -454,6 +452,7 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(pair_ok.status_code, 200)
         dev_id = pair_ok.json()["device_id"]
+        dev_tok = pair_ok.json()["device_token"]
         self.assertEqual(len(self.client.get("/api/v1/jarvis/devices", headers=headers).json()), 1)
 
         desk_cmd2 = self.client.post(
@@ -461,9 +460,31 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
             json={"text": "Open Calculator on my PC", "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
             headers=headers,
         ).json()
-        self.assertEqual(desk_cmd2["step_results"][0]["result"]["status"], "DISPATCHED_TO_DEVICE")
+        self.assertEqual(desk_cmd2["step_results"][0]["result"]["status"], "QUEUED")
+        job_id = desk_cmd2["step_results"][0]["result"]["job_id"]
 
+        # Simulate genuine desktop companion heartbeat + poll + execution receipt
+        hb = self.client.post(f"/api/v1/jarvis/devices/{dev_id}/heartbeat", headers={"X-Device-Token": dev_tok})
+        self.assertEqual(hb.status_code, 200)
+        nxt = self.client.get(f"/api/v1/jarvis/devices/{dev_id}/commands/next", headers={"X-Device-Token": dev_tok})
+        self.assertEqual(nxt.status_code, 200)
+        self.assertEqual(nxt.json()["job"]["job_id"], job_id)
+        nxt_again = self.client.get(f"/api/v1/jarvis/devices/{dev_id}/commands/next", headers={"X-Device-Token": dev_tok})
+        self.assertIsNone(nxt_again.json()["job"])
+        res_post = self.client.post(
+            f"/api/v1/jarvis/devices/{dev_id}/commands/{job_id}/result",
+            headers={"X-Device-Token": dev_tok},
+            json={"status": "SUCCEEDED", "output": {"pid": 4242}},
+        )
+        self.assertEqual(res_post.status_code, 200)
+        self.assertEqual(res_post.json()["status"], "SUCCEEDED")
+
+        # Revoked device must fail immediately with 403
         self.assertEqual(self.client.delete(f"/api/v1/jarvis/devices/{dev_id}", headers=headers).status_code, 200)
+        self.assertEqual(
+            self.client.post(f"/api/v1/jarvis/devices/{dev_id}/heartbeat", headers={"X-Device-Token": dev_tok}).status_code,
+            403,
+        )
 
         # Desktop companion security checks (path escape & unapproved binary rejected)
         import importlib.util
@@ -477,3 +498,174 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         allowed_root = Path.cwd() / "docs"
         with self.assertRaises(PermissionError):
             desk_sec.resolve_safe_user_path(str(allowed_root / ".." / ".." / "etc" / "passwd"), [allowed_root])
+
+    async def test_v2_conversational_dialogue_advice_and_twin_headcount(self):
+        u = self._register_user("convo_v2@example.com", name="Sahil Sharma")
+        headers = {"X-Access-Token": u["access_token"]}
+        org_id = self._create_org(u["access_token"], "Horizon Labs")
+        self.client.post("/api/v1/twin/links", json={"org_id": org_id}, headers=headers)
+
+        # 1. Greeting uses user profile name dynamically, runs ZERO financial tools
+        g = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Hi Jarvis", "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}, "timezone": "Asia/Kolkata"}},
+            headers=headers,
+        ).json()
+        self.assertEqual(g["mode"], "GREETING")
+        self.assertEqual(g["step_results"], [])
+        self.assertIn("Sahil", g["final_response"])
+        tid = g["thread_id"]
+
+        # 2. Small talk ("How are you?") -> conversational response, zero tools
+        st = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "How are you?", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(st["mode"], "SMALL_TALK")
+        self.assertEqual(st["step_results"], [])
+
+        # 3. Advice-only turn -> reads spending without creating unsolicited budget proposals
+        await self.db.expenses.insert_one({
+            "user_id": u["user"]["id"],
+            "amount": 5000.0,
+            "category": "FOOD",
+            "description": "Groceries & dining",
+            "date": datetime.utcnow(),
+            "payment_method": "UPI",
+        })
+        adv = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Help me reduce my food expenses by 20%", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(adv["mode"], "FINANCIAL_ADVICE")
+        self.assertEqual(adv["status"], "COMPLETED")
+        self.assertEqual(adv["pending_approvals"], [])
+        self.assertIn("4,000", adv["final_response"])
+
+        # 4. Follow-up acceptance ("Set the suggested food budget") -> stages ₹4,000 approval proposal
+        bud = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Set the suggested food budget", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(bud["status"], "AWAITING_APPROVAL")
+        self.assertEqual(bud["pending_approvals"][0]["arguments"]["monthly_limit"], 4000.0)
+
+        # 5. Headcount math in Twin ("two people at ₹30,000 each" -> 60,000 hire, 0 withdrawal)
+        tw = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Can I hire two people at ₹30,000 each for six months if revenue falls 15%?", "thread_id": tid, "frontend_context": {"page_key": "twin", "current_path": "/individual/twin", "active_org_id": org_id, "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(tw["status"], "COMPLETED")
+        sim_res = tw["step_results"][0]["result"]
+        self.assertEqual(sim_res["scenario_params"]["proposed_new_hire_monthly"], 60000.0)
+        self.assertEqual(sim_res["scenario_params"]["proposed_owner_withdrawal_monthly"], 0.0)
+        self.assertEqual(sim_res["scenario_params"]["horizon_months"], 6)
+
+        # 6. Sleep vs Mic-off vs Unsupported external transfer
+        tr_unsup = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Send ₹5000 to my friend via UPI right now", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(tr_unsup["mode"], "UNSUPPORTED")
+
+        slp = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "That's all, thanks. Go to sleep", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(slp["intent"], "control_standby")
+        self.assertEqual(slp["ui_actions"][0]["tool"], "ui.close_overlay")
+
+        moff = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Turn off microphone", "thread_id": tid, "frontend_context": {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}},
+            headers=headers,
+        ).json()
+        self.assertEqual(moff["intent"], "control_mic_off")
+        self.assertEqual(moff["ui_actions"][0]["tool"], "ui.disarm_mic")
+
+    async def test_v2_proactive_worker_quiet_hours_stale_digest_and_voice_honesty(self):
+        u = self._register_user("worker_v2@example.com")
+        headers = {"X-Access-Token": u["access_token"]}
+
+        # Unconfigured realtime voice never fakes rt_ session tokens
+        rt = self.client.post("/api/v1/jarvis/voice/session?provider=openai_realtime", headers=headers)
+        self.assertEqual(rt.status_code, 200)
+        self.assertEqual(rt.json()["status"], "UNCONFIGURED")
+        self.assertIsNone(rt.json().get("ephemeral_session_id"))
+
+        # Seed over-limit budget + create alert rule with quiet hours 22..7 IST
+        await self.db.ind_budgets.insert_one({
+            "user_id": u["user"]["id"],
+            "category": "FOOD",
+            "monthly_limit": 2000.0,
+            "alert_threshold_pct": 80.0,
+        })
+        await self.db.expenses.insert_one({
+            "user_id": u["user"]["id"],
+            "amount": 2500.0,
+            "category": "FOOD",
+            "description": "High spend",
+            "date": datetime.utcnow(),
+            "payment_method": "UPI",
+        })
+        r_doc = {
+            "user_id": u["user"]["id"],
+            "org_id": None,
+            "name": "Food cap",
+            "condition_type": "BUDGET_UTILIZATION",
+            "threshold": 80.0,
+            "evaluation_interval_minutes": 15,
+            "quiet_hours_start": 22,
+            "quiet_hours_end": 7,
+            "timezone": "Asia/Kolkata",
+            "cooldown_minutes": 60,
+            "channel": "in_app",
+            "enabled": True,
+            "last_evaluated_at": None,
+            "last_triggered_at": None,
+            "last_dedup_key": None,
+            "snoozed_until": None,
+        }
+        ins = await self.db.jarvis_alert_rules.insert_one(r_doc)
+
+        # Quiet hour UTC 18:00 == IST 23:30 (quiet!) -> worker tick suppresses push delivery
+        tick_quiet = await run_proactive_worker_tick(self.db, now_override=datetime(2026, 12, 11, 18, 0, 0))
+        self.assertTrue(tick_quiet["acquired"])
+        self.assertEqual(tick_quiet["emitted"], 0)
+
+        # Insights view still reports finding cleanly with suppressed badge
+        feed = self.client.get("/api/v1/jarvis/proactive", headers=headers).json()
+        self.assertGreaterEqual(feed["alert_count"], 1)
+
+        # Active hour UTC 09:00 == IST 14:30 -> worker tick emits alert once and stores notification
+        await self.db.jarvis_alert_rules.update_one({"_id": ins.inserted_id}, {"$set": {"last_evaluated_at": None}})
+        tick_day = await run_proactive_worker_tick(self.db, now_override=datetime(2026, 12, 11, 9, 0, 0))
+        self.assertEqual(tick_day["emitted"], 1)
+        self.assertEqual(await self.db.jarvis_proactive_notifications.count_documents({"user_id": u["user"]["id"]}), 1)
+
+        # Stale digest / version check on approval commit returns 409 Conflict cleanly
+        st_cmd = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Create a travel budget of ₹6,000", "frontend_context": {"page_key": "budgets", "current_path": "/individual/budgets", "filters": {}}},
+            headers=headers,
+        ).json()
+        ap = st_cmd["pending_approvals"][0]
+        stale_res = self.client.post(
+            f"/api/v1/jarvis/approvals/{ap['id']}/decision",
+            json={"decision": "APPROVE", "expected_digest": "wrong_stale_digest"},
+            headers=headers,
+        )
+        self.assertEqual(stale_res.status_code, 409)
+
+        # WebSocket first-message authentication works without token in query string
+        with self.client.websocket_connect("/api/v1/jarvis/ws") as ws:
+            ws.send_json({"type": "auth", "token": u["access_token"]})
+            hello = ws.receive_json()
+            self.assertEqual(hello["type"], "ws.connected")
+            self.assertEqual(hello["user_id"], u["user"]["id"])

@@ -33,21 +33,22 @@ from app.jarvis.router import router as jarvis_router
 
 import asyncio
 from app.business.ai.scheduler import start_ai_summary_scheduler
+from app.jarvis.alerts import run_proactive_worker_loop
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle."""
     await connect_to_mongodb()
     
-    # Start the scheduled AI summary generation in the background
-    from app.database import get_db
-    # We can't use Depends(get_db) directly here, we just get the client
+    # Start background AI summary & durable JARVIS proactive alert workers
     from app.database import db
     scheduler_task = asyncio.create_task(start_ai_summary_scheduler(db))
+    proactive_task = asyncio.create_task(run_proactive_worker_loop(db, interval_seconds=60))
     
     yield
     
     scheduler_task.cancel()
+    proactive_task.cancel()
     await close_mongodb_connection()
 
 

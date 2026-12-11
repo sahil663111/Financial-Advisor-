@@ -1,19 +1,44 @@
 """
-Durable Proactive Monitoring & Alert Rules Engine.
+Durable Proactive Monitoring, Quiet-Hours Policy & Background Alert Worker.
 
-Evaluates user-authorized alert rules against live domain & ML services with:
-  - Per-rule cooldown & deduplication keys (hysteresis)
-  - Quiet-hours suppression
+Separates financial insight evaluation from notification delivery:
+  - Evaluates rules using user/org scoped permission revalidation
+  - Enforces quiet hours in the rule's configured IANA timezone before emitting notifications
+  - Uses distributed MongoDB leases + per-event dedupe keys so worker replicas never duplicate alerts
   - Never triggers automated financial mutations
 """
+import asyncio
 from datetime import datetime, timedelta
 import hashlib
+import logging
 from typing import Any, Optional
+import uuid
+from zoneinfo import ZoneInfo
 from bson import ObjectId
 
-from app.jarvis.schemas import AlertPatchRequest, AlertRuleRequest
+from app.jarvis.events import emit_user_alert
 from app.jarvis.permissions import resolve_and_authorize_org
+from app.jarvis.schemas import AlertPatchRequest, AlertRuleRequest
 from app.utils.exceptions import bad_request, forbidden, not_found
+
+logger = logging.getLogger(__name__)
+_WORKER_ID = f"worker_{uuid.uuid4().hex[:10]}"
+
+
+def _local_hour(timezone_name: Optional[str], utc_now: datetime) -> int:
+    try:
+        tz = ZoneInfo(timezone_name or "Asia/Kolkata")
+        return utc_now.replace(tzinfo=ZoneInfo("UTC")).astimezone(tz).hour
+    except Exception:
+        return (utc_now.hour + 5) % 24
+
+
+def _in_quiet_hours(local_hour: int, start_h: int, end_h: int) -> bool:
+    if start_h == end_h:
+        return False
+    if start_h < end_h:
+        return start_h <= local_hour < end_h
+    return local_hour >= start_h or local_hour < end_h
 
 
 async def create_alert_rule(user_id: str, req: AlertRuleRequest, db) -> dict[str, Any]:
@@ -85,27 +110,38 @@ async def delete_alert_rule(user_id: str, alert_id: str, db) -> dict[str, Any]:
     return {"deleted": True, "id": alert_id}
 
 
-def _in_quiet_hours(now_hour: int, start_h: int, end_h: int) -> bool:
-    if start_h == end_h:
-        return False
-    if start_h < end_h:
-        return start_h <= now_hour < end_h
-    return now_hour >= start_h or now_hour < end_h
-
-
-async def evaluate_rule(rule: dict[str, Any], db, ignore_quiet_hours: bool = False) -> Optional[dict[str, Any]]:
-    """Evaluate a single persisted rule against real financial & ML state."""
-    now = datetime.utcnow()
+async def evaluate_rule(
+    rule: dict[str, Any],
+    db,
+    *,
+    for_notification_delivery: bool = True,
+    now_override: Optional[datetime] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Evaluate a persisted rule against authoritative financial & ML state.
+    - Enforces quiet hours cleanly for push/spoken notification delivery.
+    - When `for_notification_delivery=False` (user-requested insights UI), still evaluates findings
+      honestly while tagging `quiet_hours_suppressed=True` if currently inside quiet hours.
+    """
+    now = now_override or datetime.utcnow()
     if not rule.get("enabled", True):
         return None
     snoozed = rule.get("snoozed_until")
     if isinstance(snoozed, datetime) and snoozed > now:
         return None
+
+    in_quiet = _in_quiet_hours(
+        _local_hour(rule.get("timezone"), now),
+        int(rule.get("quiet_hours_start", 22)),
+        int(rule.get("quiet_hours_end", 7)),
+    )
+    if for_notification_delivery and in_quiet:
+        await db.jarvis_alert_rules.update_one({"_id": rule["_id"]}, {"$set": {"last_evaluated_at": now}})
+        return None
+
     last_trig = rule.get("last_triggered_at")
     cooldown = int(rule.get("cooldown_minutes", 240))
-    if isinstance(last_trig, datetime) and (now - last_trig) < timedelta(minutes=cooldown):
-        return None
-    if not ignore_quiet_hours and _in_quiet_hours(now.hour, int(rule.get("quiet_hours_start", 22)), int(rule.get("quiet_hours_end", 7))):
+    if for_notification_delivery and isinstance(last_trig, datetime) and (now - last_trig) < timedelta(minutes=cooldown):
         return None
 
     uid = rule["user_id"]
@@ -135,10 +171,12 @@ async def evaluate_rule(rule: dict[str, Any], db, ignore_quiet_hours: bool = Fal
         hot = [b for b in bdata.get("budgets", []) if float(b.get("utilization_pct", 0.0)) >= threshold]
         if hot:
             top = hot[0]
+            spent_val = float(top.get("spent_inr", top.get("spent", 0.0)) or 0.0)
+            limit_val = float(top.get("limit_inr", top.get("monthly_limit", 0.0)) or 0.0)
             triggered_payload = {
                 "severity": "WARNING",
                 "title": f"Budget Alert: {top['category']} at {top['utilization_pct']}%",
-                "message": f"{top['category']} spending reached ₹{top['spent']:,.0f} of ₹{top['monthly_limit']:,.0f}.",
+                "message": f"{top['category']} spending reached ₹{spent_val:,.0f} of ₹{limit_val:,.0f}.",
                 "metric_value": float(top["utilization_pct"]),
                 "deterministic": True,
             }
@@ -192,44 +230,60 @@ async def evaluate_rule(rule: dict[str, Any], db, ignore_quiet_hours: bool = Fal
 
     dedup_raw = f"{rule['_id']}:{ctype}:{triggered_payload['metric_value']}"
     dedup_key = hashlib.sha256(dedup_raw.encode()).hexdigest()[:16]
-    if rule.get("last_dedup_key") == dedup_key and last_trig and (now - last_trig) < timedelta(hours=24):
-        return None
+    if for_notification_delivery:
+        if rule.get("last_dedup_key") == dedup_key and last_trig and (now - last_trig) < timedelta(hours=24):
+            return None
+        # Atomic dedupe claim prevents duplicate emissions across workers
+        claimed = await db.jarvis_alert_rules.find_one_and_update(
+            {
+                "_id": rule["_id"],
+                "$or": [
+                    {"last_dedup_key": {"$ne": dedup_key}},
+                    {"last_triggered_at": None},
+                    {"last_triggered_at": {"$lt": now - timedelta(hours=24)}},
+                ],
+            },
+            {"$set": {"last_triggered_at": now, "last_dedup_key": dedup_key}},
+        )
+        if not claimed:
+            return None
 
-    await db.jarvis_alert_rules.update_one(
-        {"_id": rule["_id"]},
-        {"$set": {"last_triggered_at": now, "last_dedup_key": dedup_key}},
-    )
     return {
         "rule_id": str(rule["_id"]),
         "condition_type": ctype,
         "triggered_at": now.isoformat() + "Z",
+        "quiet_hours_suppressed": in_quiet,
+        "delivery_eligible": not in_quiet,
         **triggered_payload,
     }
 
 
 async def collect_proactive_insights(user_id: str, db, org_id: Optional[str] = None) -> dict[str, Any]:
     """
-    Gather live proactive alerts from persisted user rules + built-in financial/ML monitors.
+    Gather live proactive insights for user-requested Insights UI.
+    Does NOT bypass quiet hours for notification delivery; marks suppressed alerts explicitly.
     """
     alerts: list[dict[str, Any]] = []
 
-    # 1. Evaluate user-configured durable rules
     async for rule in db.jarvis_alert_rules.find({"user_id": user_id, "enabled": True}).limit(25):
-        fired = await evaluate_rule(rule, db, ignore_quiet_hours=True)
+        fired = await evaluate_rule(rule, db, for_notification_delivery=False)
         if fired:
             alerts.append(fired)
 
-    # 2. Passive individual health signals (budgets, upcoming bills, recurring price hikes)
     try:
         from app.individual.ai.tools.financial_tools import get_budgets_and_pots_summary, get_subscriptions_summary
         b = await get_budgets_and_pots_summary(user_id)
         for item in b.get("budgets", []):
-            if item.get("status") in ("WARNING", "EXCEEDED"):
+            util = float(item.get("utilization_pct", 0.0) or 0.0)
+            status_val = item.get("status") or ("EXCEEDED" if util >= 100 else ("WARNING" if util >= 80 else "OK"))
+            if status_val in ("WARNING", "EXCEEDED"):
+                spent_val = float(item.get("spent_inr", item.get("spent", 0.0)) or 0.0)
+                limit_val = float(item.get("limit_inr", item.get("monthly_limit", 0.0)) or 0.0)
                 alerts.append({
                     "source": "budget_monitor",
-                    "severity": "CRITICAL" if item["status"] == "EXCEEDED" else "WARNING",
-                    "title": f"{item['category']} budget {item['status'].lower()} ({item['utilization_pct']}%)",
-                    "message": f"Spent ₹{item['spent']:,.0f} vs ₹{item['monthly_limit']:,.0f} limit.",
+                    "severity": "CRITICAL" if status_val == "EXCEEDED" else "WARNING",
+                    "title": f"{item['category']} budget {status_val.lower()} ({util}%)",
+                    "message": f"Spent ₹{spent_val:,.0f} vs ₹{limit_val:,.0f} limit.",
                     "deterministic": True,
                 })
         s = await get_subscriptions_summary(user_id)
@@ -244,7 +298,6 @@ async def collect_proactive_insights(user_id: str, db, org_id: Optional[str] = N
     except Exception:
         pass
 
-    # 3. Authorized business signals (runway, invoice delays, anomalies)
     resolved_org, _, err = await resolve_and_authorize_org(user_id, org_id, "read", db)
     if resolved_org and not err:
         try:
@@ -271,9 +324,93 @@ async def collect_proactive_insights(user_id: str, db, org_id: Optional[str] = N
         except Exception:
             pass
 
+    worker_health = await get_worker_health(db)
     return {
         "checked_at": datetime.utcnow().isoformat() + "Z",
         "org_id": resolved_org,
         "alert_count": len(alerts),
         "alerts": alerts,
+        "worker": worker_health,
     }
+
+
+async def run_proactive_worker_tick(db, *, now_override: Optional[datetime] = None) -> dict[str, Any]:
+    """
+    Acquire distributed worker lease (`jarvis_worker_leases`) and evaluate due enabled alert rules
+    independently of any page request, delivering eligible non-quiet alerts via SSE/WS + DB store.
+    """
+    if db is None:
+        return {"acquired": False, "evaluated": 0, "emitted": 0}
+    now = now_override or datetime.utcnow()
+    lease_expires = now + timedelta(seconds=90)
+
+    # Atomic distributed lease acquisition
+    existing = await db.jarvis_worker_leases.find_one({"_id": "proactive_alerts_worker"})
+    if existing and existing.get("owner_id") != _WORKER_ID and isinstance(existing.get("expires_at"), datetime) and existing["expires_at"] > now:
+        return {"acquired": False, "evaluated": 0, "emitted": 0}
+
+    await db.jarvis_worker_leases.update_one(
+        {"_id": "proactive_alerts_worker"},
+        {"$set": {"owner_id": _WORKER_ID, "last_tick_at": now, "expires_at": lease_expires}},
+        upsert=True,
+    )
+
+    evaluated = 0
+    emitted = 0
+    async for rule in db.jarvis_alert_rules.find({"enabled": True}).limit(100):
+        interval = int(rule.get("evaluation_interval_minutes", 60))
+        last_ev = rule.get("last_evaluated_at")
+        if isinstance(last_ev, datetime) and (now - last_ev) < timedelta(minutes=interval):
+            continue
+        evaluated += 1
+        fired = await evaluate_rule(rule, db, for_notification_delivery=True, now_override=now)
+        if fired:
+            notif_doc = {
+                "user_id": rule["user_id"],
+                "rule_id": fired["rule_id"],
+                "title": fired["title"],
+                "message": fired["message"],
+                "severity": fired["severity"],
+                "channel": rule.get("channel", "in_app"),
+                "acknowledged": False,
+                "created_at": now,
+            }
+            await db.jarvis_proactive_notifications.insert_one(notif_doc)
+            await emit_user_alert(rule["user_id"], fired)
+            emitted += 1
+
+    await db.jarvis_worker_leases.update_one(
+        {"_id": "proactive_alerts_worker"},
+        {"$set": {"last_completed_at": datetime.utcnow(), "last_evaluated_count": evaluated, "last_emitted_count": emitted}},
+        upsert=True,
+    )
+    return {"acquired": True, "evaluated": evaluated, "emitted": emitted}
+
+
+async def get_worker_health(db) -> dict[str, Any]:
+    if db is None:
+        return {"status": "OFFLINE", "last_tick_at": None}
+    doc = await db.jarvis_worker_leases.find_one({"_id": "proactive_alerts_worker"})
+    if not doc:
+        return {"status": "STARTING", "last_tick_at": None}
+    last_tick = doc.get("last_tick_at")
+    is_active = isinstance(last_tick, datetime) and (datetime.utcnow() - last_tick).total_seconds() < 180
+    return {
+        "status": "RUNNING" if is_active else "STALE",
+        "owner_id": doc.get("owner_id"),
+        "last_tick_at": last_tick.isoformat() + "Z" if isinstance(last_tick, datetime) else None,
+        "last_evaluated_count": doc.get("last_evaluated_count", 0),
+        "last_emitted_count": doc.get("last_emitted_count", 0),
+    }
+
+
+async def run_proactive_worker_loop(db, interval_seconds: int = 60) -> None:
+    """Durable background scheduler loop launched in FastAPI lifespan."""
+    while True:
+        try:
+            await run_proactive_worker_tick(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Proactive alert worker tick failed cleanly: %s", exc)
+        await asyncio.sleep(interval_seconds)

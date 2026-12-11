@@ -10,7 +10,10 @@ All JARVIS tools are registered in `backend/app/jarvis/tools/registry.py` with `
 | `ui.open_modal` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Registered modal IDs only |
 | `ui.fill_form` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Pre-fill only (no auto-submit) |
 | `ui.show_chart` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Recharts Bar/Line payload |
-| `ui.highlight` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Accessible target focus |
+| `ui.highlight` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Accessible target highlight (`requires_frontend_ack`) |
+| `ui.disarm_mic` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Disarms standby mic tracks & listeners |
+| `system.capabilities_summary` | `system` | `READ` | `AUTO` | Authenticated user | Live `build_capabilities_manifest` inspection |
+| `preference.update` | `system` | `ROUTINE_MUTATION` | `AUTO` | Authenticated user | Updates communication tone/verbosity/name |
 | `ui.set_theme` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | `ThemeContext` |
 | `ui.set_privacy` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | `ThemeContext.togglePrivacyMode` |
 | `ui.refresh` | `ui` | `UI_ONLY` | `AUTO` | Authenticated user | Active `PageAdapter.refresh` |

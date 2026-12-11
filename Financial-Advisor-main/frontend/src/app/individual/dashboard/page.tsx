@@ -10,6 +10,7 @@ import {
   expenses as expensesApi,
 } from '@/lib/api';
 import { useTheme } from '@/contexts/ThemeContext';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, formatMonth, formatDate, getHealthColor, GOAL_ICONS, CATEGORY_EMOJI } from '@/lib/utils';
 import type { DashboardData } from '@/types';
 import {
@@ -52,6 +53,7 @@ function HealthScoreRing({ score }: { score: number }) {
 }
 
 export default function DashboardPage() {
+  const { registerPageAdapter } = useJarvis();
   const { colorMode, widgets, toggleWidget, moveWidget, resetDashboardWidgets, privacyMode } = useTheme();
   const [data, setData] = useState<DashboardData | null>(null);
   const [agePlan, setAgePlan] = useState<any>(null);
@@ -68,26 +70,47 @@ export default function DashboardPage() {
 
   const isLight = colorMode === 'light';
 
+  const loadAll = async () => {
+    setLoading(true);
+    try {
+      const [d, p, b, s, ex, di]: any[] = await Promise.all([
+        dashboardApi.get(),
+        planApi.get().catch(() => null),
+        budgetsApi.getAll().catch(() => null),
+        subsApi.list().catch(() => null),
+        expensesApi.list({ limit: 6 }).catch(() => ({ data: [] })),
+        dashboardApi.decisionIntelligence().catch(() => null),
+      ]);
+      setData(d);
+      setAgePlan(p);
+      setBudgetsData(b);
+      setSubsData(s);
+      setRecentExpenses(ex?.data || []);
+      setDecisionIntel(di);
+    } catch (e: any) {
+      setError(e.message || 'Failed to load dashboard');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    Promise.all([
-      dashboardApi.get(),
-      planApi.get().catch(() => null),
-      budgetsApi.getAll().catch(() => null),
-      subsApi.list().catch(() => null),
-      expensesApi.list({ limit: 6 }).catch(() => ({ data: [] })),
-      dashboardApi.decisionIntelligence().catch(() => null),
-    ])
-      .then(([d, p, b, s, ex, di]: any[]) => {
-        setData(d);
-        setAgePlan(p);
-        setBudgetsData(b);
-        setSubsData(s);
-        setRecentExpenses(ex?.data || []);
-        setDecisionIntel(di);
-      })
-      .catch((e: any) => setError(e.message || 'Failed to load dashboard'))
-      .finally(() => setLoading(false));
+    void loadAll();
   }, []);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'individual_dashboard',
+      supportedActions: ['applyFilter', 'refresh', 'getContext'],
+      applyFilter: (f) => {
+        if (typeof f.category === 'string') setActivityCategory(f.category.toUpperCase());
+        if (typeof f.search === 'string') setActivitySearch(f.search);
+        return true;
+      },
+      refresh: loadAll,
+      getContext: () => ({ page_key: 'individual_dashboard', activityCategory, has_data: Boolean(data) }),
+    });
+  }, [registerPageAdapter, activityCategory, data]);
 
   const filteredActivities = useMemo(() => {
     const q = activitySearch.trim().toLowerCase();

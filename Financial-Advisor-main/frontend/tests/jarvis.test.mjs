@@ -145,11 +145,13 @@ test('DoubleClapDetector synthetic PCM suite handles all edge cases cleanly', as
   assert.equal(sustainedRes.wakes.length, 0);
   assert.ok(sustainedRes.transients.some((t) => t.reason === 'sustained_sound_rejected'));
 
-  // 8. Clipped mic input -> rejected, 0 wakes
+  // 8. Sustained continuous clipped mic saturation (3+ clipped frames) -> rejected, 0 wakes
   const clipRes = runFrames([
     ...warmup,
     { samples: makeClippedFrame(), tsMs: 110 },
-    { samples: makeSilenceFrame(), tsMs: 130 },
+    { samples: makeClippedFrame(), tsMs: 120 },
+    { samples: makeClippedFrame(), tsMs: 130 },
+    { samples: makeSilenceFrame(), tsMs: 140 },
   ]);
   assert.equal(clipRes.wakes.length, 0);
   assert.ok(clipRes.transients.some((t) => t.reason === 'clipped_input_rejected'));
@@ -177,7 +179,58 @@ test('DoubleClapDetector synthetic PCM suite handles all edge cases cleanly', as
   assert.equal(gatedDet.processFrame(makeClapFrame(), 410).wakeTriggered, false);
 });
 
-test('UI Action Dispatcher enforces route allowlists, adapter readiness, and safe downloads', async () => {
+test('DoubleClapDetector V2: quiet mic, calibration analyzer, seq monotonic guard & wake-word parser', async () => {
+  const { DoubleClapDetector, computeCalibrationRecommendation } = await loadTsModule('../src/lib/jarvis/audio/clapDetector.ts');
+  const { extractWakeTrailingCommand } = await loadTsModule('../src/lib/jarvis/audio/providers.ts');
+
+  // Out-of-order / duplicate frameSeq rejected
+  const det = new DoubleClapDetector({ sensitivity: 0.7 });
+  const r1 = det.processFrame(makeSilenceFrame(), 10, 1);
+  assert.equal(r1.lastRejectionReason, null);
+  const rDup = det.processFrame(makeClapFrame(), 20, 1);
+  assert.equal(rDup.lastRejectionReason, 'duplicate_or_out_of_order_frame');
+
+  // Realistic quiet built-in laptop mic claps (~15ms impulsive decay bursting across frame, peak ~0.045)
+  const makeQuietClap = (amp = 0.045) => {
+    const f = new Float32Array(512);
+    for (let j = 0; j < 180; j++) {
+      f[40 + j] = amp * Math.exp(-j / 45) * (j % 3 === 0 ? 1 : -0.6);
+    }
+    return f;
+  };
+  for (let i = 0; i < 40; i++) det.processFrame(makeSilenceFrame(512, 0.0008), 30 + i * 10, 2 + i);
+  det.processFrame(makeQuietClap(0.045), 500, 50);
+  det.processFrame(makeSilenceFrame(512, 0.0008), 520, 51);
+  det.processFrame(makeQuietClap(0.048), 830, 52);
+  const finalQuiet = det.processFrame(makeSilenceFrame(512, 0.0008), 850, 53);
+  assert.equal(finalQuiet.wakeTriggered, true);
+  assert.equal(finalQuiet.elapsedPairMs, 330);
+
+  // Guided calibration recommendation derives safe bounded settings
+  const cal = computeCalibrationRecommendation(
+    [0.002, 0.003, 0.0025],
+    [0.007, 0.008, 0.007],
+    [
+      { peak: 0.045, snrDb: 18, crestFactor: 4.1, durationMs: 42, gapMs: null },
+      { peak: 0.048, snrDb: 19, crestFactor: 4.0, durationMs: 38, gapMs: 310 },
+      { peak: 0.042, snrDb: 17, crestFactor: 3.8, durationMs: 46, gapMs: 420 },
+    ],
+  );
+  assert.equal(cal.ready, true);
+  assert.ok(cal.recommendedMinIntervalMs >= 100 && cal.recommendedMaxIntervalMs <= 1150);
+
+  // Wake word trailing command parser
+  const w1 = extractWakeTrailingCommand('Hey Jarvis', 'hey jarvis');
+  assert.equal(w1.matched, true);
+  assert.equal(w1.trailingCommand, '');
+  const w2 = extractWakeTrailingCommand('Hey Jarvis, show my net worth', 'hey jarvis');
+  assert.equal(w2.matched, true);
+  assert.equal(w2.trailingCommand, 'show my net worth');
+  const w3 = extractWakeTrailingCommand('random conversation about weather', 'hey jarvis');
+  assert.equal(w3.matched, false);
+});
+
+test('UI Action Dispatcher enforces route allowlists, adapter readiness, fillForm, highlight & safe downloads', async () => {
   const routesMod = await loadTsModule('../src/lib/jarvis/routes.ts');
   const { dispatchUIAction } = await loadTsModule('../src/lib/jarvis/actions.ts', {
     './routes': routesMod,
@@ -185,14 +238,19 @@ test('UI Action Dispatcher enforces route allowlists, adapter readiness, and saf
 
   const navigated = [];
   const applied = [];
+  const filled = [];
+  const highlighted = [];
   const deps = {
-    navigate: (u) => navigated.push(u),
+    navigate: async (u) => { navigated.push(u); return true; },
     activePageKey: 'expenses',
     getAdapter: (k) => (k === 'expenses' ? {
       pageKey: 'expenses',
       applyFilter: (f) => { applied.push(f); return true; },
+      fillForm: (fields) => { filled.push(fields); return true; },
+      highlight: (tid) => { highlighted.push(tid); return tid === 'biggest_transaction'; },
+      getContext: () => ({ page_key: 'expenses' }),
     } : undefined),
-    downloadReport: async () => {},
+    downloadReport: async () => true,
   };
 
   const navOk = await dispatchUIAction({
@@ -210,6 +268,14 @@ test('UI Action Dispatcher enforces route allowlists, adapter readiness, and saf
   }, deps);
   assert.equal(navBad.status, 'FAILED');
 
+  // No arbitrary /internal path allowed when page_key is unregistered
+  const navArbitrary = await dispatchUIAction({
+    action_id: 'a2b',
+    tool: 'ui.navigate',
+    params: { page_key: 'unknown_page', path: '/some/arbitrary/path' },
+  }, deps);
+  assert.equal(navArbitrary.status, 'FAILED');
+
   const filtOk = await dispatchUIAction({
     action_id: 'a3',
     tool: 'ui.set_filter',
@@ -217,6 +283,29 @@ test('UI Action Dispatcher enforces route allowlists, adapter readiness, and saf
   }, deps);
   assert.equal(filtOk.status, 'SUCCEEDED');
   assert.equal(applied[0].category, 'FOOD');
+
+  const fillOk = await dispatchUIAction({
+    action_id: 'a3b',
+    tool: 'ui.fill_form',
+    params: { page_key: 'expenses', form_id: 'expense', fields: { amount: 450, category: 'FOOD' } },
+  }, deps);
+  assert.equal(fillOk.status, 'SUCCEEDED');
+  assert.equal(filled[0].amount, 450);
+
+  const hlOk = await dispatchUIAction({
+    action_id: 'a3c',
+    tool: 'ui.highlight',
+    params: { page_key: 'expenses', target_id: 'biggest_transaction' },
+  }, deps);
+  assert.equal(hlOk.status, 'SUCCEEDED');
+  assert.equal(highlighted[0], 'biggest_transaction');
+
+  const unsupportedPage = await dispatchUIAction({
+    action_id: 'a3d',
+    tool: 'ui.set_filter',
+    params: { page_key: 'calculators', category: 'FOOD' },
+  }, deps);
+  assert.equal(unsupportedPage.status, 'UNSUPPORTED');
 
   const dlBad = await dispatchUIAction({
     action_id: 'a4',

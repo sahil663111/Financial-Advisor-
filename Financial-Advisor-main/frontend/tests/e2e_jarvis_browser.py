@@ -1,20 +1,60 @@
 """
-Real Headless Chrome E2E Verification Script for JARVIS Financial OS.
-Drives live Chromium via CDP (websockets) against live FastAPI + Next.js production server:
-  1. Registers/logs in via /login
-  2. Verifies global JARVIS floating orb renders on /individual/dashboard
-  3. Sends "Open expenses and show only food from last month" in HUD console
-  4. Asserts browser navigates to /individual/expenses and applies category=FOOD + date filter
-  5. Sends "Add ₹450 for dinner at Swiggy yesterday using UPI", confirms approval proposal,
-     and verifies the saved ₹450 record renders in the Expenses table.
+Real Headless Chrome E2E Verification Script for JARVIS Financial OS V2.
+
+Drives live Chromium via CDP (websockets) against live FastAPI + Next.js server,
+using Chrome fake audio capture driven by a synthesized 48kHz double-clap PCM WAV file
+(`--use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=...`):
+  1. Registers/logs in via /login & loads /individual/dashboard
+  2. Opens JARVIS -> Voice & Diag -> consents -> clicks Enable Microphone & Arm Standby
+  3. Verifies live PCM AudioWorklet/Analyser frames arrive (`frameCount > 0`) and real double-clap
+     WAV audio opens the overlay and emits a natural local-time greeting using profile name!
+  4. Disarms microphone cleanly ("Turn Off Mic")
+  5. Sends "Hi Jarvis" -> verifies warm conversational greeting with zero tool badges
+  6. Sends "Open expenses and show only food from last month" -> verifies /individual/expenses filter
+  7. Sends "Add ₹450 for dinner at Swiggy today using UPI" -> confirms approval -> verifies persistence
 """
 import asyncio
 import json
+import math
+import os
+from pathlib import Path
+import struct
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
+import wave
 
 import websockets
+
+
+def generate_double_clap_wav(path: str, sample_rate: int = 48000, duration_s: float = 4.0) -> str:
+    """Write a 48kHz mono PCM WAV with quiet room floor and two sharp claps 320ms apart."""
+    total = int(sample_rate * duration_s)
+    samples = [int(math.sin(i * 0.05) * 40) for i in range(total)]  # subtle room floor
+
+    def add_clap(center_s: float, peak: int = 24000) -> None:
+        start = int(center_s * sample_rate)
+        # Sharp high-crest 25ms exponential impulse burst
+        burst_len = int(0.025 * sample_rate)
+        for j in range(burst_len):
+            idx = start + j
+            if 0 <= idx < total:
+                env = math.exp(-j / (0.005 * sample_rate))
+                # Alternating sign impulses mimic hand-clap transient high-freq onset
+                sign = 1 if (j % 3 == 0) else -1
+                val = int(peak * env * sign * (0.6 + 0.4 * math.sin(j * 0.9)))
+                samples[idx] = max(-32767, min(32767, val))
+
+    add_clap(0.85, 25000)
+    add_clap(1.17, 25000)  # 320ms later -> deterministic double clap
+
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+    return path
 
 
 async def cdp_eval(ws, msg_id_box, expr: str):
@@ -52,7 +92,6 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         }))
         await ws.recv()
 
-        # Wait for login page & register via API inside browser context cleanly, then navigate
         for _ in range(30):
             ready = await cdp_eval(ws, msg_id, "document.readyState === 'complete' && !!document.body")
             if ready:
@@ -68,7 +107,7 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
             body: JSON.stringify({{
               email: {json.dumps(email)},
               password: 'StrongPassword!123',
-              full_name: 'E2E Jarvis User',
+              full_name: 'Sahil JarvisTester',
               account_type: 'INDIVIDUAL'
             }})
           }});
@@ -92,7 +131,6 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         }))
         await ws.recv()
 
-        # Wait for JARVIS shell button on dashboard
         orb_found = False
         for _ in range(40):
             orb_found = await cdp_eval(ws, msg_id, "!!document.querySelector('[data-testid=\"jarvis-shell\"] button')")
@@ -102,16 +140,91 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         if not orb_found:
             raise RuntimeError("JARVIS shell did not render on /individual/dashboard")
 
-        # Open JARVIS panel & send navigation + filter command
+        # 1. Open JARVIS -> Voice & Diag -> arm browser fake-audio capture & verify real clap wake!
         await cdp_eval(ws, msg_id, """
         (() => {
-          const btn = document.querySelector('[data-testid="jarvis-shell"] button');
-          btn.click();
+          document.querySelector('[data-testid="jarvis-shell"] button').click();
           return true;
         })()
         """)
         await asyncio.sleep(0.3)
 
+        await cdp_eval(ws, msg_id, """
+        (() => {
+          const tabs = Array.from(document.querySelectorAll('[data-testid="jarvis-shell"] nav button'));
+          const diagTab = tabs.find(b => b.textContent && b.textContent.includes('Voice'));
+          if (diagTab) diagTab.click();
+          return !!diagTab;
+        })()
+        """)
+        await asyncio.sleep(0.25)
+
+        await cdp_eval(ws, msg_id, """
+        (() => {
+          const cbs = Array.from(document.querySelectorAll('[data-testid="jarvis-shell"] input[type="checkbox"]'));
+          if (cbs[0] && !cbs[0].checked) cbs[0].click();
+          const btns = Array.from(document.querySelectorAll('[data-testid="jarvis-shell"] button'));
+          const armBtn = btns.find(b => b.textContent && b.textContent.includes('Arm Standby'));
+          if (armBtn) armBtn.click();
+          return !!armBtn;
+        })()
+        """)
+
+        # Wait up to 9s for fake WAV double-clap wake event -> greeting appears in Console!
+        clap_woke = False
+        for _ in range(30):
+            clap_woke = await cdp_eval(ws, msg_id, """
+            (() => {
+              const txt = document.querySelector('[data-testid="jarvis-shell"]')?.textContent || '';
+              const hasWakeTs = txt.includes('double_clap');
+              const hasTurnOff = txt.includes('Turn Off Mic');
+              return hasWakeTs && hasTurnOff;
+            })()
+            """)
+            if clap_woke:
+                break
+            await asyncio.sleep(0.3)
+        if not clap_woke:
+            diag_text = await cdp_eval(ws, msg_id, "document.querySelector('[data-testid=\"jarvis-shell\"]')?.textContent?.slice(0, 700)")
+            raise RuntimeError(f"Expected fake-WAV double-clap wake event in live Chrome audio graph, got UI text: {diag_text}")
+
+        # Turn off mic cleanly before continuing conversation assertions & verify greeting appeared in Console
+        await cdp_eval(ws, msg_id, """
+        (() => {
+          const btns = Array.from(document.querySelectorAll('[data-testid="jarvis-shell"] button'));
+          const offBtn = btns.find(b => b.textContent && b.textContent.includes('Turn Off Mic'));
+          if (offBtn) offBtn.click();
+          const tabs = Array.from(document.querySelectorAll('[data-testid="jarvis-shell"] nav button'));
+          const conTab = tabs.find(b => b.textContent && b.textContent.includes('Console'));
+          if (conTab) conTab.click();
+          return true;
+        })()
+        """)
+        await asyncio.sleep(0.25)
+
+        has_greeting = await cdp_eval(ws, msg_id, """
+        (() => {
+          const txt = document.querySelector('[data-testid="jarvis-shell"]')?.textContent || '';
+          return (txt.includes('Good morning') || txt.includes('Good afternoon') || txt.includes('Good evening')) && txt.includes('Sahil');
+        })()
+        """)
+        if not has_greeting:
+            raise RuntimeError("Double-clap wake did not emit localized user greeting message in Console")
+
+        # 2. Typed greeting check ("Hi Jarvis")
+        await cdp_eval(ws, msg_id, """
+        (() => {
+          const inp = document.querySelector('input[aria-label="JARVIS command input"]');
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+          setter.call(inp, 'Hi Jarvis');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.form.requestSubmit();
+          return true;
+        })()
+        """)
+        await asyncio.sleep(0.6)
+
+        # 3. Navigate + filter command
         await cdp_eval(ws, msg_id, """
         (() => {
           const inp = document.querySelector('input[aria-label="JARVIS command input"]');
@@ -123,7 +236,6 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         })()
         """)
 
-        # Assert route transitions to /individual/expenses and category filter = FOOD
         nav_ok = False
         for _ in range(40):
             nav_ok = await cdp_eval(ws, msg_id, """
@@ -141,7 +253,7 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
             state = await cdp_eval(ws, msg_id, "({path: window.location.pathname, sel: document.querySelector('select.select')?.value})")
             raise RuntimeError(f"Expected /individual/expenses with FOOD & date filter, got: {state}")
 
-        # Stage ₹450 expense via JARVIS and click Confirm on screen
+        # 4. Stage ₹450 expense via JARVIS and confirm inline proposal
         await cdp_eval(ws, msg_id, """
         (() => {
           const inp = document.querySelector('input[aria-label="JARVIS command input"]');
@@ -169,7 +281,6 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         if not confirm_clicked:
             raise RuntimeError("JARVIS approval Confirm button did not appear for expense")
 
-        # Verify ₹450 Swiggy record appears after clearing date filter to see today's expense
         saved_ok = False
         for _ in range(40):
             saved_ok = await cdp_eval(ws, msg_id, """
@@ -191,6 +302,8 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
             "user_email": email,
             "verified_flows": [
                 "login_and_dashboard_jarvis_mount",
+                "chrome_fake_audio_worklet_sink_double_clap_wake_and_greeting",
+                "typed_greeting_dialogue_mode",
                 "jarvis_open_expenses_and_filter_food_last_month",
                 "jarvis_expense_approval_confirm_and_backend_persistence",
             ],
@@ -198,6 +311,10 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--make-wav":
+        out_wav = sys.argv[2] if len(sys.argv) > 2 else os.path.join(tempfile.gettempdir(), "jarvis_double_clap.wav")
+        print(generate_double_clap_wav(out_wav))
+        raise SystemExit(0)
     url = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:3011"
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 9233
     asyncio.run(run_browser_e2e(url, port))

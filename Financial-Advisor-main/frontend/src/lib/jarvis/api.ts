@@ -1,4 +1,5 @@
 import { tokenStore } from '@/lib/api';
+import type { UIReceiptStatus } from './actions';
 import type {
   ApprovalProposal,
   FrontendContextEnvelope,
@@ -54,7 +55,16 @@ export const jarvisApi = {
       method: 'POST',
     }),
 
-  sendUIReceipt: (runId: string, body: { action_id: string; tool: string; status: 'SUCCEEDED' | 'FAILED'; detail?: string }) =>
+  sendUIReceipt: (
+    runId: string,
+    body: {
+      action_id: string;
+      tool: string;
+      status: UIReceiptStatus;
+      detail?: string;
+      verified_state?: Record<string, unknown>;
+    },
+  ) =>
     jarvisFetch<{ recorded: boolean }>(`/runs/${runId}/ui-receipts`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -103,14 +113,21 @@ export const jarvisApi = {
       `/proactive${orgId ? `?org_id=${encodeURIComponent(orgId)}` : ''}`,
     ),
 
+  createRealtimeVoiceSession: () =>
+    jarvisFetch<Record<string, unknown>>('/voice/session?provider=openai_realtime', { method: 'POST' }),
+
+  listDevices: () => jarvisFetch<Array<Record<string, unknown>>>('/devices'),
+  startDevicePairing: () => jarvisFetch<{ pairing_code: string; expires_at: string }>('/devices/pair/start', { method: 'POST' }),
+  revokeDevice: (deviceId: string) => jarvisFetch<{ revoked: boolean }>(`/devices/${deviceId}`, { method: 'DELETE' }),
+
   /** Download report cleanly using header-authenticated fetch (never puts tokens in URLs). */
-  downloadReportWithAuth: async (url: string, filename: string): Promise<void> => {
+  downloadReportWithAuth: async (url: string, filename: string): Promise<boolean> => {
     const token = tokenStore.get();
     const res = await fetch(url, {
       headers: token ? { 'X-Access-Token': token } : {},
       credentials: 'include',
     });
-    if (!res.ok) throw new Error(`Download failed (${res.status})`);
+    if (!res.ok) return false;
     const blob = await res.blob();
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -120,6 +137,7 @@ export const jarvisApi = {
     a.click();
     a.remove();
     URL.revokeObjectURL(objUrl);
+    return true;
   },
 
   /** Authenticated header-based SSE subscription with sequence cursor replay. */

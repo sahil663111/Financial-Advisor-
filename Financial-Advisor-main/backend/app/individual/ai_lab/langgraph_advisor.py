@@ -165,12 +165,22 @@ def _extract_twin_query_params(query: str, org_id: str) -> TwinSimulateRequest:
         withdrawal = _parse_inr_number(m_draw.group(1), m_draw.group(2))
 
     m_hire = re.search(
-        rf"(?:hire|hiring|new employee|recruit|staff)\s+(?:\w+\s+){{0,3}}?(?:at|for|of|salary)?\s*{amt_group}",
+        rf"(?:hire|hiring|recruit|employ|add)\s+(?:(\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)\s+)?(?:\w+\s+){{0,3}}?(?:at|for|of|salary)?\s*{amt_group}(?:\s*(?:each|per person|per employee|apiece))?",
         q,
         re.I,
     )
     if m_hire:
-        hire_cost = _parse_inr_number(m_hire.group(1), m_hire.group(2))
+        head_raw = (m_hire.group(1) or "").lower()
+        _HEAD_WORDS = {
+            "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4,
+            "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        }
+        headcount = _HEAD_WORDS[head_raw] if head_raw in _HEAD_WORDS else (int(head_raw) if head_raw.isdigit() else 1)
+        per_unit = _parse_inr_number(m_hire.group(2), m_hire.group(3))
+        is_each = bool(re.search(r"\b(?:each|per person|per employee|apiece)\b", q, re.I)) or headcount > 1
+        hire_cost = per_unit * headcount if is_each else per_unit
+        if not m_draw:
+            withdrawal = 0.0
 
     m_rev = (
         re.search(r"(-?\d+(?:\.\d+)?)\s*%\s*(?:revenue|sales|income)?\s*(?:drop|fall|falls|decline|declines|dip|shock|cut)", q, re.I)

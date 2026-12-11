@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { indBudgets as api } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, CATEGORY_EMOJI } from '@/lib/utils';
 import {
   Wallet, Plus, Trash2, ArrowUpRight, ArrowDownLeft,
@@ -17,6 +18,7 @@ const POT_ICONS = ['📱', '🚗', '🎁', '✈️', '🏠', '💍', '💻', '�
 const POT_COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6'];
 
 export default function BudgetsAndPotsPage() {
+  const { registerPageAdapter } = useJarvis();
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'budgets' | 'pots'>('budgets');
@@ -42,6 +44,38 @@ export default function BudgetsAndPotsPage() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'budgets',
+      supportedActions: ['openModal', 'fillForm', 'refresh', 'getContext'],
+      openModal: (modalId, prefill) => {
+        if (modalId === 'add_budget') {
+          if (prefill?.category || prefill?.monthly_limit) {
+            setBudgetForm((p) => ({
+              ...p,
+              category: String(prefill.category || p.category).toUpperCase(),
+              monthly_limit: String(prefill.monthly_limit || p.monthly_limit),
+            }));
+          }
+          setShowBudgetModal(true);
+          return true;
+        }
+        return false;
+      },
+      fillForm: (fields) => {
+        setBudgetForm((p) => ({
+          ...p,
+          category: fields.category ? String(fields.category).toUpperCase() : p.category,
+          monthly_limit: fields.monthly_limit ? String(fields.monthly_limit) : p.monthly_limit,
+        }));
+        setShowBudgetModal(true);
+        return true;
+      },
+      refresh: load,
+      getContext: () => ({ page_key: 'budgets', tab }),
+    });
+  }, [registerPageAdapter, load, tab]);
 
   const handleSaveBudget = async (e: React.FormEvent) => {
     e.preventDefault();

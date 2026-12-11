@@ -5,6 +5,23 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class DialogueDecisionType(str, Enum):
+    GREETING = "GREETING"
+    SMALL_TALK = "SMALL_TALK"
+    GENERAL_QUESTION = "GENERAL_QUESTION"
+    FINANCIAL_ADVICE = "FINANCIAL_ADVICE"
+    EXPLAIN_SCREEN = "EXPLAIN_SCREEN"
+    CLARIFICATION = "CLARIFICATION"
+    TASK_REQUEST = "TASK_REQUEST"
+    FOLLOW_UP = "FOLLOW_UP"
+    CORRECTION = "CORRECTION"
+    APPROVAL_DISCUSSION = "APPROVAL_DISCUSSION"
+    CANCEL = "CANCEL"
+    SLEEP = "SLEEP"
+    HELP = "HELP"
+    UNSUPPORTED = "UNSUPPORTED"
+
+
 class RiskClass(str, Enum):
     UI_ONLY = "UI_ONLY"
     READ = "READ"
@@ -65,13 +82,15 @@ class ApprovalDecisionRequest(BaseModel):
     decision: Literal["APPROVE", "REJECT"]
     note: Optional[str] = Field(default=None, max_length=400)
     edited_arguments: Optional[dict[str, Any]] = None
+    expected_version: Optional[int] = Field(default=None, ge=1)
+    expected_digest: Optional[str] = Field(default=None, max_length=128)
 
 
 class UIReceiptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action_id: str = Field(..., min_length=1, max_length=80)
     tool: str = Field(..., min_length=1, max_length=80)
-    status: Literal["SUCCEEDED", "FAILED"]
+    status: Literal["QUEUED", "DISPATCHED", "SUCCEEDED", "FAILED", "UNSUPPORTED", "CANCELLED"]
     detail: Optional[str] = Field(default=None, max_length=400)
     verified_state: dict[str, Any] = Field(default_factory=dict)
 
@@ -100,6 +119,13 @@ class PreferencesRequest(BaseModel):
     consent_mic_background: bool = False
     preferred_date_range: str = Field(default="this_month", max_length=40)
     preferred_report_format: Literal["csv", "pdf", "excel"] = "pdf"
+    preferred_name: Optional[str] = Field(default=None, max_length=60)
+    tone_style: Literal["WARM", "FORMAL", "DIRECT"] = "WARM"
+    inactivity_timeout_sec: int = Field(default=45, ge=15, le=180)
+    clap_echo_cancellation: bool = False
+    clap_auto_gain: bool = False
+    clap_noise_suppression: bool = False
+    preferred_mic_device_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class AlertRuleRequest(BaseModel):
@@ -150,6 +176,13 @@ class DesktopCommandResultRequest(BaseModel):
     error: Optional[str] = Field(default=None, max_length=400)
 
 
+class DesktopJobResultRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["SUCCEEDED", "FAILED"]
+    output: dict[str, Any] = Field(default_factory=dict)
+    error: Optional[str] = Field(default=None, max_length=400)
+
+
 class PlannedStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
     step_id: str = Field(..., min_length=1, max_length=32)
@@ -163,9 +196,13 @@ class ExecutionPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_version: int = 1
     intent: str = Field(..., min_length=1, max_length=80)
+    dialogue_mode: DialogueDecisionType = DialogueDecisionType.TASK_REQUEST
+    direct_response: Optional[str] = Field(default=None, max_length=1600)
+    spoken_response: Optional[str] = Field(default=None, max_length=400)
+    expecting_follow_up: bool = True
     clarification_needed: bool = False
     clarification_question: Optional[str] = Field(default=None, max_length=400)
-    steps: list[PlannedStep] = Field(default_factory=list, max_length=6)
+    steps: list[PlannedStep] = Field(default_factory=list, max_length=12)
     planner_source: str = "deterministic"
 
 

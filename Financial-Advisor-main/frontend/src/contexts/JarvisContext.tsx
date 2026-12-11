@@ -15,15 +15,24 @@ import { AccentTheme, useTheme } from '@/contexts/ThemeContext';
 import { businessOrg as orgApi } from '@/lib/api';
 import { dispatchUIAction, PageAdapter } from '@/lib/jarvis/actions';
 import { jarvisApi } from '@/lib/jarvis/api';
-import { DoubleClapDetector, TransientEvent } from '@/lib/jarvis/audio/clapDetector';
+import {
+  CalibrationPairSample,
+  CalibrationRecommendation,
+  computeCalibrationRecommendation,
+  DoubleClapDetector,
+  TransientEvent,
+} from '@/lib/jarvis/audio/clapDetector';
 import {
   BrowserTTSProvider,
   playAckChime,
   WebSpeechSTTProvider,
+  WebSpeechWakeWordProvider,
 } from '@/lib/jarvis/audio/providers';
 import { ROUTE_PATHS } from '@/lib/jarvis/routes';
 import type {
   ApprovalProposal,
+  AudioDiagnosticsSnapshot,
+  AudioInputDeviceInfo,
   FrontendContextEnvelope,
   JarvisChartSpec,
   JarvisEventRecord,
@@ -42,8 +51,8 @@ const DEFAULT_PREFS: JarvisPreferences = {
   wake_word_enabled: false,
   wake_word: 'hey jarvis',
   sensitivity: 0.65,
-  min_clap_interval_ms: 150,
-  max_clap_interval_ms: 700,
+  min_clap_interval_ms: 140,
+  max_clap_interval_ms: 750,
   cooldown_ms: 2000,
   quiet_mode: false,
   speaking_rate: 1.05,
@@ -53,6 +62,57 @@ const DEFAULT_PREFS: JarvisPreferences = {
   consent_mic_background: false,
   preferred_date_range: 'this_month',
   preferred_report_format: 'pdf',
+  preferred_name: null,
+  tone_style: 'WARM',
+  inactivity_timeout_sec: 45,
+  clap_echo_cancellation: false,
+  clap_auto_gain: false,
+  clap_noise_suppression: false,
+  preferred_mic_device_id: null,
+};
+
+const INITIAL_DIAGNOSTICS: AudioDiagnosticsSnapshot = {
+  deviceId: null,
+  deviceLabel: 'None',
+  trackState: 'none',
+  trackMuted: false,
+  sampleRate: 48000,
+  contextState: 'none',
+  captureMode: 'none',
+  appliedConstraints: {},
+  frameCount: 0,
+  framesPerSec: 0,
+  msSinceLastFrame: null,
+  rms: 0,
+  peak: 0,
+  noiseFloor: 0.004,
+  snrDb: 0,
+  crestFactor: 1,
+  gated: false,
+  inCooldown: false,
+  lastRejectionReason: null,
+  lastWakeTimestamp: null,
+  lastWakeSource: null,
+  sttSupported: false,
+  wakeWordStatus: 'disabled',
+  permission: 'unknown',
+  lastError: null,
+};
+
+export interface CalibrationWizardState {
+  phase: 'IDLE' | 'AMBIENT' | 'CLAP_PAIRS' | 'DONE' | 'FAILED';
+  ambientSecondsLeft: number;
+  pairsCollected: number;
+  targetPairs: number;
+  recommendation: CalibrationRecommendation | null;
+}
+
+const INITIAL_CALIBRATION_WIZARD: CalibrationWizardState = {
+  phase: 'IDLE',
+  ambientSecondsLeft: 0,
+  pairsCollected: 0,
+  targetPairs: 5,
+  recommendation: null,
 };
 
 function inferPageKey(pathname: string): string {
@@ -64,6 +124,21 @@ function inferPageKey(pathname: string): string {
   return 'unknown';
 }
 
+function buildGreetingText(fullName?: string | null, preferredName?: string | null, toneStyle?: string): string {
+  const hour = new Date().getHours();
+  const period = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+  const rawName = (preferredName || fullName || '').trim();
+  const displayName = rawName ? rawName.split(/\s+/)[0] : '';
+  const namePart = displayName ? `, ${displayName}` : '';
+  if (toneStyle === 'FORMAL') {
+    return `${period}${namePart}. Financial OS is ready. How may I assist you?`;
+  }
+  if (toneStyle === 'DIRECT') {
+    return `${period}${namePart}. I'm ready — what would you like to check or do?`;
+  }
+  return `${period}${namePart}. I'm here. What can I help you with?`;
+}
+
 interface JarvisContextValue {
   open: boolean;
   setOpen: (v: boolean) => void;
@@ -73,6 +148,7 @@ interface JarvisContextValue {
   noiseFloor: number;
   lastTransients: TransientEvent[];
   lastPairGapMs: number | null;
+  testWakeCount: number;
   calibrationTestOnly: boolean;
   setCalibrationTestOnly: (v: boolean) => void;
   interimTranscript: string;
@@ -89,12 +165,16 @@ interface JarvisContextValue {
   setFrontendFilters: (f: Record<string, unknown>) => void;
   selectedRecord: { id: string; type: string; values?: Record<string, unknown> } | null;
   setSelectedRecord: (rec: { id: string; type: string; values?: Record<string, unknown> } | null) => void;
+  audioDiagnostics: AudioDiagnosticsSnapshot;
+  audioInputDevices: AudioInputDeviceInfo[];
+  calibrationWizard: CalibrationWizardState;
   registerPageAdapter: (adapter: PageAdapter) => () => void;
   submitCommand: (
     text: string,
     mode?: 'text' | 'voice' | 'clap_voice' | 'wake_word',
     voiceConf?: number,
   ) => Promise<void>;
+  activateAssistant: (source: 'double_clap' | 'wake_word' | 'manual', trailingCommand?: string) => void;
   decideApproval: (
     approvalId: string,
     decision: 'APPROVE' | 'REJECT',
@@ -103,8 +183,14 @@ interface JarvisContextValue {
   cancelActiveRun: () => Promise<void>;
   stopSpeechAndMic: () => void;
   startPushToTalk: () => void;
-  armAudioStandby: (withConsent?: boolean) => Promise<boolean>;
+  armAudioStandby: (withConsent?: boolean, deviceIdOverride?: string | null) => Promise<boolean>;
+  reconnectMicrophone: () => Promise<boolean>;
+  refreshAudioDevices: () => Promise<AudioInputDeviceInfo[]>;
   disarmAudioStandby: () => void;
+  startCalibrationWizard: () => Promise<void>;
+  cancelCalibrationWizard: () => void;
+  applyCalibrationRecommendation: () => Promise<void>;
+  exportAudioDiagnosticsJson: () => string;
   updatePrefs: (partial: Partial<JarvisPreferences>) => Promise<void>;
   refreshProactive: () => Promise<void>;
   clearConversation: () => Promise<void>;
@@ -130,6 +216,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [noiseFloor, setNoiseFloor] = useState(0.004);
   const [lastTransients, setLastTransients] = useState<TransientEvent[]>([]);
   const [lastPairGapMs, setLastPairGapMs] = useState<number | null>(null);
+  const [testWakeCount, setTestWakeCount] = useState(0);
   const [calibrationTestOnly, setCalibrationTestOnly] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
 
@@ -145,65 +232,198 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
   const [frontendFilters, setFrontendFilters] = useState<Record<string, unknown>>({});
   const [selectedRecord, setSelectedRecord] = useState<{ id: string; type: string; values?: Record<string, unknown> } | null>(null);
+  const [audioDiagnostics, setAudioDiagnostics] = useState<AudioDiagnosticsSnapshot>(INITIAL_DIAGNOSTICS);
+  const [audioInputDevices, setAudioInputDevices] = useState<AudioInputDeviceInfo[]>([]);
+  const [calibrationWizard, setCalibrationWizard] = useState<CalibrationWizardState>(INITIAL_CALIBRATION_WIZARD);
 
   const adaptersRef = useRef<Map<string, PageAdapter>>(new Map());
   const adapterWaitersRef = useRef<Map<string, Set<() => void>>>(new Map());
   const sttRef = useRef<WebSpeechSTTProvider | null>(null);
   const ttsRef = useRef<BrowserTTSProvider | null>(null);
+  const wakeWordRef = useRef<WebSpeechWakeWordProvider | null>(null);
   const clapDetectorRef = useRef<DoubleClapDetector>(new DoubleClapDetector(DEFAULT_PREFS));
+
+  // Explicit retained audio graph & lifecycle refs (never leaked across re-arms)
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const gainSinkRef = useRef<GainNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
   const rafRef = useRef<number | null>(null);
+  const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const armGenerationRef = useRef(0);
+
+  // Refs avoiding stale closures in high-frequency audio callbacks & STT handlers
+  const userRef = useRef(user);
+  const prefsRef = useRef(prefs);
+  const privacyRef = useRef(privacyMode);
+  const pathnameRef = useRef(pathname);
   const activeOrgRef = useRef<string | null>(null);
+  const testOnlyRef = useRef(false);
+  const activeConversationRef = useRef(false);
   const sseAbortRef = useRef<AbortController | null>(null);
   const lastCommandRef = useRef<{ text: string; key: string; ts: number } | null>(null);
-  const testOnlyRef = useRef(false);
+  const diagMutableRef = useRef<AudioDiagnosticsSnapshot>(INITIAL_DIAGNOSTICS);
+  const lastUiEmitMsRef = useRef(0);
+  const fpsWindowStartRef = useRef(0);
+  const fpsWindowFramesRef = useRef(0);
+  const lastFramePerfRef = useRef<number | null>(null);
+  const lastAnalyserTsRef = useRef(0);
+  const calPhaseRef = useRef<'IDLE' | 'AMBIENT' | 'CLAP_PAIRS' | 'DONE' | 'FAILED'>('IDLE');
+  const calAmbientRmsRef = useRef<number[]>([]);
+  const calAmbientPeaksRef = useRef<number[]>([]);
+  const calPairsRef = useRef<CalibrationPairSample[]>([]);
+  const calTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activateAssistantRef = useRef<(source: 'double_clap' | 'wake_word' | 'manual', trailingCommand?: string) => void>(() => {});
+  const startPushToTalkRef = useRef<(fromConversationLoop?: boolean) => void>(() => {});
 
-  useEffect(() => {
-    activeOrgRef.current = activeOrgId;
-  }, [activeOrgId]);
-
-  useEffect(() => {
-    testOnlyRef.current = calibrationTestOnly;
-  }, [calibrationTestOnly]);
+  useEffect(() => { userRef.current = user; }, [user]);
+  useEffect(() => { prefsRef.current = prefs; }, [prefs]);
+  useEffect(() => { privacyRef.current = privacyMode; }, [privacyMode]);
+  useEffect(() => { pathnameRef.current = pathname; }, [pathname]);
+  useEffect(() => { activeOrgRef.current = activeOrgId; }, [activeOrgId]);
+  useEffect(() => { testOnlyRef.current = calibrationTestOnly; }, [calibrationTestOnly]);
 
   useEffect(() => {
     if (!sttRef.current) sttRef.current = new WebSpeechSTTProvider();
     if (!ttsRef.current) ttsRef.current = new BrowserTTSProvider();
+    if (!wakeWordRef.current) wakeWordRef.current = new WebSpeechWakeWordProvider();
+    diagMutableRef.current.sttSupported = sttRef.current.isSupported();
+    setAudioDiagnostics((prev) => ({ ...prev, sttSupported: Boolean(sttRef.current?.isSupported()) }));
+  }, []);
+
+  const clearInactivityTimer = useCallback(() => {
+    if (inactivityTimerRef.current !== null) {
+      clearTimeout(inactivityTimerRef.current);
+      inactivityTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshAudioDevices = useCallback(async (): Promise<AudioInputDeviceInfo[]> => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const inputs = list
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Microphone ${idx + 1}`,
+        }));
+      setAudioInputDevices(inputs);
+      return inputs;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const syncWakeWordStandby = useCallback((shouldArm: boolean) => {
+    const ww = wakeWordRef.current;
+    if (!ww) return;
+    if (!shouldArm || !prefsRef.current.wake_word_enabled || !prefsRef.current.consent_mic_background) {
+      ww.stopMonitoring();
+      diagMutableRef.current.wakeWordStatus = prefsRef.current.wake_word_enabled ? 'disarmed' : 'disabled';
+      return;
+    }
+    if (!ww.isSupported()) {
+      diagMutableRef.current.wakeWordStatus = 'unsupported_in_browser';
+      return;
+    }
+    ww.startMonitoring({
+      wakePhrase: prefsRef.current.wake_word || 'hey jarvis',
+      language: prefsRef.current.language || 'en-IN',
+      onWake: (trailingCmd) => {
+        if (!userRef.current) return;
+        activateAssistantRef.current('wake_word', trailingCmd);
+      },
+      onStatusChange: (status, detail) => {
+        diagMutableRef.current.wakeWordStatus = detail ? `${status}:${detail}` : status;
+      },
+    });
   }, []);
 
   const stopAudioTracks = useCallback(() => {
+    armGenerationRef.current += 1;
+    clearInactivityTimer();
+    activeConversationRef.current = false;
+
+    if (activationTimerRef.current !== null) {
+      clearTimeout(activationTimerRef.current);
+      activationTimerRef.current = null;
+    }
+    if (watchdogTimerRef.current !== null) {
+      clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+    if (calTimerRef.current !== null) {
+      clearInterval(calTimerRef.current);
+      calTimerRef.current = null;
+    }
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+
+    wakeWordRef.current?.stopMonitoring();
+    sttRef.current?.stopListening();
+    ttsRef.current?.stop();
+
+    try { sourceNodeRef.current?.disconnect(); } catch {}
+    try { workletNodeRef.current?.disconnect(); } catch {}
+    try {
+      if (workletNodeRef.current) workletNodeRef.current.port.onmessage = null;
+    } catch {}
+    try { gainSinkRef.current?.disconnect(); } catch {}
+    try { analyserRef.current?.disconnect(); } catch {}
+
+    sourceNodeRef.current = null;
+    workletNodeRef.current = null;
+    gainSinkRef.current = null;
+    analyserRef.current = null;
+
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.onmute = null;
+        t.onunmute = null;
+        t.stop();
+      });
       streamRef.current = null;
     }
     if (audioCtxRef.current) {
+      audioCtxRef.current.onstatechange = null;
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
-    sttRef.current?.stopListening();
-    clapDetectorRef.current.reset();
-  }, []);
+    clapDetectorRef.current.reset(true);
+    diagMutableRef.current = {
+      ...INITIAL_DIAGNOSTICS,
+      permission: diagMutableRef.current.permission,
+      sttSupported: Boolean(sttRef.current?.isSupported()),
+    };
+    setAudioDiagnostics(diagMutableRef.current);
+  }, [clearInactivityTimer]);
 
   const disarmAudioStandby = useCallback(() => {
     stopAudioTracks();
     setMicLevel(0);
-    setRuntimeState((prev) => (prev === 'DISABLED' ? 'DISABLED' : 'STANDBY'));
+    setInterimTranscript('');
+    setCalibrationWizard(INITIAL_CALIBRATION_WIZARD);
+    calPhaseRef.current = 'IDLE';
+    setRuntimeState(userRef.current ? 'STANDBY' : 'DISABLED');
   }, [stopAudioTracks]);
 
   const refreshProactive = useCallback(async () => {
-    if (!user) return;
+    if (!userRef.current) return;
     try {
       const res = await jarvisApi.getProactive(activeOrgRef.current);
       setProactiveAlerts(res.alerts || []);
     } catch {}
-  }, [user]);
+  }, []);
 
-  // Initial authenticated hydration (microphone ALWAYS defaults off unless consented)
+  // Initial authenticated hydration (microphone ALWAYS defaults off unless user arms it)
   useEffect(() => {
     if (authLoading || !user) {
       stopAudioTracks();
@@ -221,15 +441,16 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       orgApi.listOrganizations().catch(() => []),
     ]).then(([p, caps, apps, orgs]) => {
       if (cancelled) return;
+      const mergedPrefs = { ...DEFAULT_PREFS, ...p };
       setRuntimeState('STANDBY');
-      setPrefs(p);
+      setPrefs(mergedPrefs);
       setCapabilities(caps);
       setApprovals(apps);
       clapDetectorRef.current.updateConfig({
-        sensitivity: p.sensitivity,
-        minClapIntervalMs: p.min_clap_interval_ms,
-        maxClapIntervalMs: p.max_clap_interval_ms,
-        cooldownMs: p.cooldown_ms,
+        sensitivity: mergedPrefs.sensitivity,
+        minClapIntervalMs: mergedPrefs.min_clap_interval_ms,
+        maxClapIntervalMs: mergedPrefs.max_clap_interval_ms,
+        cooldownMs: mergedPrefs.cooldown_ms,
       });
       const list = orgs as Array<{ id?: string; _id?: string }>;
       if (Array.isArray(list) && list.length > 0 && !activeOrgRef.current) {
@@ -241,7 +462,6 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     return () => { cancelled = true; };
   }, [authLoading, user, stopAudioTracks, refreshProactive]);
 
-  // Cleanly release mic on logout / unmount
   useEffect(() => () => stopAudioTracks(), [stopAudioTracks]);
 
   const registerPageAdapter = useCallback((adapter: PageAdapter) => {
@@ -266,7 +486,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        setTimeout(() => resolve(adaptersRef.current.get(pageKey)), 30);
+        setTimeout(() => resolve(adaptersRef.current.get(pageKey)), 35);
       };
       const timer = setTimeout(() => {
         if (settled) return;
@@ -280,20 +500,61 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const speakIfEnabled = useCallback((summary: string) => {
-    if (!prefs.tts_enabled || prefs.quiet_mode || privacyMode || !summary.trim()) return;
+  const waitForRoute = useCallback(async (targetUrl: string, expectedPath: string): Promise<boolean> => {
+    router.push(targetUrl);
+    if (typeof window === 'undefined') return false;
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      if (window.location.pathname === expectedPath) return true;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return window.location.pathname === expectedPath;
+  }, [router]);
+
+  const returnToStandbyState = useCallback(() => {
+    clapDetectorRef.current.setGated(false);
+    if (streamRef.current && audioCtxRef.current?.state === 'running') {
+      setRuntimeState('ARMED');
+      if (prefsRef.current.wake_word_enabled && prefsRef.current.consent_mic_background) {
+        syncWakeWordStandby(true);
+      }
+    } else {
+      setRuntimeState(userRef.current ? 'STANDBY' : 'DISABLED');
+    }
+  }, [syncWakeWordStandby]);
+
+  const scheduleInactivityTimeout = useCallback(() => {
+    clearInactivityTimer();
+    const sec = Math.min(180, Math.max(15, Number(prefsRef.current.inactivity_timeout_sec || 45)));
+    inactivityTimerRef.current = setTimeout(() => {
+      activeConversationRef.current = false;
+      sttRef.current?.stopListening();
+      setInterimTranscript('');
+      returnToStandbyState();
+    }, sec * 1000);
+  }, [clearInactivityTimer, returnToStandbyState]);
+
+  const speakAndThen = useCallback((summary: string, onDone?: () => void) => {
+    const p = prefsRef.current;
+    if (!p.tts_enabled || p.quiet_mode || privacyRef.current || !summary.trim()) {
+      onDone?.();
+      return;
+    }
     clapDetectorRef.current.setGated(true);
+    wakeWordRef.current?.stopMonitoring();
+    setRuntimeState('SPEAKING');
     ttsRef.current?.speak(summary, {
-      rate: prefs.speaking_rate,
+      rate: p.speaking_rate,
+      language: p.language || 'en-IN',
       onStart: () => setRuntimeState('SPEAKING'),
       onEnd: () => {
         setTimeout(() => {
           clapDetectorRef.current.setGated(false);
-          setRuntimeState(streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY');
-        }, 250);
+          onDone?.();
+        }, 220);
       },
     });
-  }, [prefs.tts_enabled, prefs.quiet_mode, prefs.speaking_rate, privacyMode]);
+  }, []);
 
   const buildContextEnvelope = useCallback((): FrontendContextEnvelope => ({
     version: 1,
@@ -308,25 +569,35 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }), [pathname, activeOrgId, selectedRecord, frontendFilters]);
 
   const executeUIActions = useCallback(async (runId: string, actions: UIActionDirective[]) => {
-    let activeKey = inferPageKey(pathname);
+    let activeKey = inferPageKey(pathnameRef.current);
     for (const act of actions) {
       const explicitKey = typeof act.params?.page_key === 'string' && act.params.page_key ? act.params.page_key : '';
       const targetKey = explicitKey || activeKey;
-      const needsAdapter = ['ui.set_filter', 'ui.set_date_range', 'ui.open_modal', 'ui.refresh'].includes(act.tool);
+      const needsAdapter = ['ui.set_filter', 'ui.set_date_range', 'ui.open_modal', 'ui.fill_form', 'ui.refresh'].includes(act.tool);
       if (needsAdapter && targetKey && !adaptersRef.current.get(targetKey)) {
         await waitForAdapter(targetKey);
       }
       const res = await dispatchUIAction(act, {
-        navigate: (url) => router.push(url),
+        navigate: (url, expectedPath) => waitForRoute(url, expectedPath),
         setTheme: (mode, accent) => {
           if (mode) setColorMode(mode);
           if (accent) setAccent(accent as AccentTheme);
+          return Boolean(mode || accent);
         },
         setPrivacy: (enabled) => {
-          if (enabled !== privacyMode) togglePrivacyMode();
+          if (enabled !== privacyRef.current) togglePrivacyMode();
+          return true;
         },
         downloadReport: (url, fname) => jarvisApi.downloadReportWithAuth(url, fname),
-        closeOverlay: () => setOpen(false),
+        closeOverlay: () => {
+          setOpen(false);
+          activeConversationRef.current = false;
+          return true;
+        },
+        disarmMic: () => {
+          disarmAudioStandby();
+          return true;
+        },
         getAdapter: (k) => adaptersRef.current.get(k || targetKey),
         activePageKey: targetKey,
       });
@@ -339,10 +610,11 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
           tool: act.tool,
           status: res.status,
           detail: res.detail,
+          verified_state: res.verifiedState || {},
         }).catch(() => {});
       }
     }
-  }, [pathname, privacyMode, router, setAccent, setColorMode, togglePrivacyMode, waitForAdapter]);
+  }, [disarmAudioStandby, setAccent, setColorMode, togglePrivacyMode, waitForAdapter, waitForRoute]);
 
   const submitCommand = useCallback(async (
     text: string,
@@ -350,13 +622,13 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     voiceConf?: number,
   ) => {
     const cleaned = text.trim();
-    if (!cleaned || !user) return;
+    if (!cleaned || !userRef.current) return;
 
+    clearInactivityTimer();
     setOpen(true);
     setInterimTranscript('');
     setRuntimeState('THINKING');
 
-    // Reuse idempotency key for identical rapid duplicate speech/click within 10s
     const nowTs = Date.now();
     let idemKey: string;
     if (
@@ -391,7 +663,6 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       setThreadId(run.thread_id);
       setActiveRunId(run.run_id);
 
-      // Stream SSE timeline events with sequence cursor replay
       sseAbortRef.current?.abort();
       const ac = new AbortController();
       sseAbortRef.current = ac;
@@ -416,11 +687,15 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         const latestApps = await jarvisApi.getApprovals().catch(() => run.pending_approvals);
         setApprovals(latestApps);
         setRuntimeState('AWAITING_APPROVAL');
-      } else {
-        setRuntimeState(streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY');
+      } else if (run.intent === 'control_standby') {
+        activeConversationRef.current = false;
+        returnToStandbyState();
+      } else if (run.intent === 'control_mic_off') {
+        activeConversationRef.current = false;
+        disarmAudioStandby();
       }
 
-      const displayText = privacyMode && run.spoken_summary
+      const displayText = privacyRef.current && run.spoken_summary
         ? `${run.final_response} (Privacy masking active for voice output)`
         : run.final_response;
 
@@ -435,7 +710,24 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         status: run.status,
       };
       setMessages((prev) => [...prev, assistantMsg]);
-      speakIfEnabled(run.spoken_summary);
+
+      const shouldContinueListening =
+        activeConversationRef.current &&
+        run.intent !== 'control_standby' &&
+        run.intent !== 'control_mic_off' &&
+        run.next_turn?.listen_after_speech !== false &&
+        Boolean(sttRef.current?.isSupported());
+
+      speakAndThen(run.spoken_summary, () => {
+        if (run.pending_approvals?.length) {
+          setRuntimeState('AWAITING_APPROVAL');
+          if (shouldContinueListening) startPushToTalkRef.current(true);
+        } else if (shouldContinueListening) {
+          startPushToTalkRef.current(true);
+        } else {
+          returnToStandbyState();
+        }
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Command execution failed';
       setRuntimeState('ERROR');
@@ -450,49 +742,75 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         },
       ]);
     }
-  }, [user, threadId, buildContextEnvelope, executeUIActions, privacyMode, speakIfEnabled]);
+  }, [
+    buildContextEnvelope,
+    clearInactivityTimer,
+    disarmAudioStandby,
+    executeUIActions,
+    returnToStandbyState,
+    speakAndThen,
+    threadId,
+  ]);
 
   const stopSpeechAndMic = useCallback(() => {
+    clearInactivityTimer();
+    activeConversationRef.current = false;
     ttsRef.current?.stop();
     sttRef.current?.stopListening();
     clapDetectorRef.current.setGated(false);
     setInterimTranscript('');
-    setRuntimeState(streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY');
-  }, []);
+    returnToStandbyState();
+  }, [clearInactivityTimer, returnToStandbyState]);
 
-  const startPushToTalk = useCallback(() => {
-    if (!user) return;
-    // Barge-in: immediately interrupt active TTS
+  const startPushToTalk = useCallback((fromConversationLoop = false) => {
+    if (!userRef.current) return;
+    // Barge-in: stop active TTS & wake-word before opening single STT instance
     ttsRef.current?.stop();
+    wakeWordRef.current?.stopMonitoring();
     clapDetectorRef.current.setGated(true);
     setOpen(true);
 
     if (!sttRef.current?.isSupported()) {
-      setRuntimeState('STANDBY');
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `m_${Date.now()}_stt`,
-          role: 'system',
-          content: 'Browser SpeechRecognition is not available in this environment. Continue with text commands below.',
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      activeConversationRef.current = false;
+      clapDetectorRef.current.setGated(false);
+      returnToStandbyState();
+      if (!fromConversationLoop) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m_${Date.now()}_stt`,
+            role: 'system',
+            content: 'Browser SpeechRecognition is unavailable here. Use the text input below.',
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      }
       return;
     }
 
+    activeConversationRef.current = true;
+    scheduleInactivityTimeout();
     setRuntimeState('LISTENING');
     sttRef.current.startListening({
-      language: prefs.language || 'en-IN',
+      language: prefsRef.current.language || 'en-IN',
       onInterim: (t) => setInterimTranscript(t),
       onFinal: (finalText, conf) => {
+        clearInactivityTimer();
         setInterimTranscript('');
         clapDetectorRef.current.setGated(false);
         submitCommand(finalText, 'voice', conf);
       },
       onError: (code, message) => {
-        if (code === 'MIC_PERMISSION_DENIED') setMicPermission('denied');
+        if (code === 'MIC_PERMISSION_DENIED') {
+          setMicPermission('denied');
+          activeConversationRef.current = false;
+        }
         clapDetectorRef.current.setGated(false);
+        if (code === 'NO-SPEECH' && fromConversationLoop) {
+          activeConversationRef.current = false;
+          returnToStandbyState();
+          return;
+        }
         setRuntimeState('ERROR');
         setMessages((prev) => [
           ...prev,
@@ -501,113 +819,493 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       },
       onEnd: () => {
         clapDetectorRef.current.setGated(false);
-        setRuntimeState((prev) => (prev === 'LISTENING' ? (streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY') : prev));
+        setRuntimeState((prev) => {
+          if (prev !== 'LISTENING') return prev;
+          if (streamRef.current && audioCtxRef.current?.state === 'running') {
+            if (prefsRef.current.wake_word_enabled && prefsRef.current.consent_mic_background) {
+              syncWakeWordStandby(true);
+            }
+            return 'ARMED';
+          }
+          return 'STANDBY';
+        });
       },
     });
-  }, [user, prefs.language, submitCommand]);
+  }, [clearInactivityTimer, returnToStandbyState, scheduleInactivityTimeout, submitCommand, syncWakeWordStandby]);
 
-  const armAudioStandby = useCallback(async (withConsent = false): Promise<boolean> => {
+  useEffect(() => { startPushToTalkRef.current = startPushToTalk; }, [startPushToTalk]);
+
+  const activateAssistant = useCallback((
+    source: 'double_clap' | 'wake_word' | 'manual',
+    trailingCommand?: string,
+  ) => {
+    if (!userRef.current) return;
+    if (activationTimerRef.current !== null) {
+      clearTimeout(activationTimerRef.current);
+      activationTimerRef.current = null;
+    }
+
+    wakeWordRef.current?.stopMonitoring();
+    ttsRef.current?.stop();
+    setOpen(true);
+    setRuntimeState('ACTIVATING');
+    activeConversationRef.current = true;
+    diagMutableRef.current.lastWakeTimestamp = new Date().toISOString();
+    diagMutableRef.current.lastWakeSource = source;
+    setAudioDiagnostics({ ...diagMutableRef.current });
+
+    if (source !== 'manual') {
+      playAckChime(prefsRef.current.quiet_mode);
+    }
+
+    if (trailingCommand && trailingCommand.trim()) {
+      submitCommand(trailingCommand.trim(), source === 'wake_word' ? 'wake_word' : 'clap_voice');
+      return;
+    }
+
+    const greeting = buildGreetingText(
+      userRef.current?.full_name,
+      prefsRef.current.preferred_name,
+      prefsRef.current.tone_style,
+    );
+    setRuntimeState('GREETING');
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `m_${Date.now()}_greet`,
+        role: 'assistant',
+        content: greeting,
+        timestamp: new Date().toISOString(),
+        status: 'COMPLETED',
+      },
+    ]);
+
+    speakAndThen(greeting, () => {
+      if (sttRef.current?.isSupported()) {
+        startPushToTalk(true);
+      } else {
+        returnToStandbyState();
+      }
+    });
+  }, [returnToStandbyState, speakAndThen, startPushToTalk, submitCommand]);
+
+  useEffect(() => { activateAssistantRef.current = activateAssistant; }, [activateAssistant]);
+
+  const startCalibrationWizard = useCallback(async () => {
+    if (!streamRef.current || audioCtxRef.current?.state !== 'running') {
+      const ok = await navigator.mediaDevices?.getUserMedia ? true : false;
+      if (!ok) return;
+    }
+    if (calTimerRef.current !== null) {
+      clearInterval(calTimerRef.current);
+      calTimerRef.current = null;
+    }
+    calAmbientRmsRef.current = [];
+    calAmbientPeaksRef.current = [];
+    calPairsRef.current = [];
+    calPhaseRef.current = 'AMBIENT';
+    setCalibrationTestOnly(true);
+    setCalibrationWizard({
+      phase: 'AMBIENT',
+      ambientSecondsLeft: 4,
+      pairsCollected: 0,
+      targetPairs: 5,
+      recommendation: null,
+    });
+
+    let left = 4;
+    calTimerRef.current = setInterval(() => {
+      left -= 1;
+      if (left > 0) {
+        setCalibrationWizard((prev) => ({ ...prev, ambientSecondsLeft: left }));
+      } else {
+        if (calTimerRef.current !== null) {
+          clearInterval(calTimerRef.current);
+          calTimerRef.current = null;
+        }
+        calPhaseRef.current = 'CLAP_PAIRS';
+        setCalibrationWizard((prev) => ({
+          ...prev,
+          phase: 'CLAP_PAIRS',
+          ambientSecondsLeft: 0,
+        }));
+      }
+    }, 1000);
+  }, []);
+
+  const cancelCalibrationWizard = useCallback(() => {
+    if (calTimerRef.current !== null) {
+      clearInterval(calTimerRef.current);
+      calTimerRef.current = null;
+    }
+    calPhaseRef.current = 'IDLE';
+    setCalibrationWizard(INITIAL_CALIBRATION_WIZARD);
+  }, []);
+
+  const applyCalibrationRecommendation = useCallback(async () => {
+    const rec = calibrationWizard.recommendation;
+    if (!rec || !rec.ready) return;
+    const updated = await jarvisApi.updatePreferences({
+      sensitivity: rec.recommendedSensitivity,
+      min_clap_interval_ms: rec.recommendedMinIntervalMs,
+      max_clap_interval_ms: rec.recommendedMaxIntervalMs,
+    });
+    const merged = { ...DEFAULT_PREFS, ...updated };
+    setPrefs(merged);
+    clapDetectorRef.current.updateConfig({
+      sensitivity: rec.recommendedSensitivity,
+      minClapIntervalMs: rec.recommendedMinIntervalMs,
+      maxClapIntervalMs: rec.recommendedMaxIntervalMs,
+      maxTransientDurationMs: rec.recommendedMaxDurationMs,
+      minPeakAmplitude: rec.recommendedMinPeak,
+    });
+    calPhaseRef.current = 'IDLE';
+    setCalibrationTestOnly(false);
+    setCalibrationWizard(INITIAL_CALIBRATION_WIZARD);
+  }, [calibrationWizard.recommendation]);
+
+  const armAudioStandby = useCallback(async (withConsent = false, deviceIdOverride?: string | null): Promise<boolean> => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setMicPermission('unsupported');
+      diagMutableRef.current.permission = 'unsupported';
+      diagMutableRef.current.lastError = 'navigator.mediaDevices.getUserMedia is unsupported in this browser context (requires HTTPS or localhost).';
+      setAudioDiagnostics({ ...diagMutableRef.current });
       return false;
     }
+
+    stopAudioTracks();
+    const myGen = armGenerationRef.current;
+    setRuntimeState('ARMING');
+    const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : prefsRef.current.preferred_mic_device_id;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: false, // keep transients intact for clap detection
-          autoGainControl: true,
-        },
-      });
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: Boolean(prefsRef.current.clap_echo_cancellation ?? false),
+        noiseSuppression: Boolean(prefsRef.current.clap_noise_suppression ?? false),
+        autoGainControl: Boolean(prefsRef.current.clap_auto_gain ?? false),
+        channelCount: 1,
+        ...(targetDeviceId ? { deviceId: { exact: targetDeviceId } } : {}),
+      };
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      if (myGen !== armGenerationRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
       setMicPermission('granted');
       streamRef.current = stream;
+      const track = stream.getAudioTracks()[0];
+      const trackSettings = track?.getSettings?.() || {};
+
+      await refreshAudioDevices();
 
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AC();
       audioCtxRef.current = ctx;
-      const source = ctx.createMediaStreamSource(stream);
 
-      const handlePcmFrame = (samples: Float32Array) => {
-        const res = clapDetectorRef.current.processFrame(samples, performance.now());
-        setMicLevel(Math.min(1, res.rms * 6));
-        setNoiseFloor(res.noiseFloor);
+      try {
+        await ctx.resume();
+      } catch {}
+
+      if (ctx.state !== 'running') {
+        diagMutableRef.current = {
+          ...diagMutableRef.current,
+          deviceId: trackSettings.deviceId || null,
+          deviceLabel: track?.label || 'Default Microphone',
+          trackState: track?.readyState === 'live' ? 'live' : 'ended',
+          trackMuted: Boolean(track?.muted),
+          sampleRate: ctx.sampleRate || 48000,
+          contextState: ctx.state,
+          permission: 'granted',
+          lastError: 'AudioContext remained suspended due to browser autoplay policy. Click Reconnect Microphone.',
+        };
+        setAudioDiagnostics({ ...diagMutableRef.current });
+        setRuntimeState('ERROR');
+        return false;
+      }
+
+      ctx.onstatechange = () => {
+        if (myGen !== armGenerationRef.current) return;
+        diagMutableRef.current.contextState = ctx.state;
+        if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+          clapDetectorRef.current.reset();
+          setRuntimeState('PAUSED');
+        }
+        setAudioDiagnostics({ ...diagMutableRef.current });
+      };
+
+      if (track) {
+        track.onended = () => {
+          if (myGen !== armGenerationRef.current) return;
+          diagMutableRef.current.trackState = 'ended';
+          diagMutableRef.current.lastError = 'Microphone track ended unexpectedly (device unplugged or permission revoked).';
+          setAudioDiagnostics({ ...diagMutableRef.current });
+          setRuntimeState('ERROR');
+        };
+        track.onmute = () => {
+          diagMutableRef.current.trackMuted = true;
+          setAudioDiagnostics({ ...diagMutableRef.current });
+        };
+        track.onunmute = () => {
+          diagMutableRef.current.trackMuted = false;
+          setAudioDiagnostics({ ...diagMutableRef.current });
+        };
+      }
+
+      clapDetectorRef.current.updateConfig({ sampleRate: ctx.sampleRate || 48000 });
+      fpsWindowStartRef.current = performance.now();
+      fpsWindowFramesRef.current = 0;
+      lastFramePerfRef.current = null;
+
+      diagMutableRef.current = {
+        ...diagMutableRef.current,
+        deviceId: trackSettings.deviceId || null,
+        deviceLabel: track?.label || 'Default Microphone',
+        trackState: track?.readyState === 'live' ? 'live' : 'ended',
+        trackMuted: Boolean(track?.muted),
+        sampleRate: ctx.sampleRate || 48000,
+        contextState: ctx.state,
+        appliedConstraints: trackSettings as Record<string, unknown>,
+        frameCount: 0,
+        framesPerSec: 0,
+        permission: 'granted',
+        lastError: null,
+      };
+
+      let receivedFirstFrame = false;
+      let resolveFirstFrame: ((ok: boolean) => void) | null = null;
+      const firstFramePromise = new Promise<boolean>((r) => { resolveFirstFrame = r; });
+
+      const handlePcmFrame = (samples: Float32Array, timestampMs: number, frameSeq?: number) => {
+        if (myGen !== armGenerationRef.current) return;
+        const nowPerf = performance.now();
+        if (!receivedFirstFrame) {
+          receivedFirstFrame = true;
+          resolveFirstFrame?.(true);
+        }
+
+        fpsWindowFramesRef.current += 1;
+        const elapsedWin = nowPerf - fpsWindowStartRef.current;
+        if (elapsedWin >= 1000) {
+          diagMutableRef.current.framesPerSec = Number(((fpsWindowFramesRef.current * 1000) / elapsedWin).toFixed(1));
+          fpsWindowStartRef.current = nowPerf;
+          fpsWindowFramesRef.current = 0;
+        }
+        diagMutableRef.current.frameCount += 1;
+        diagMutableRef.current.msSinceLastFrame = lastFramePerfRef.current !== null ? Math.round(nowPerf - lastFramePerfRef.current) : 0;
+        lastFramePerfRef.current = nowPerf;
+
+        const res = clapDetectorRef.current.processFrame(samples, timestampMs, frameSeq);
+
+        // Calibration sampling if guided wizard active
+        if (calPhaseRef.current === 'AMBIENT') {
+          calAmbientRmsRef.current.push(res.rms);
+          calAmbientPeaksRef.current.push(res.peak);
+        } else if (calPhaseRef.current === 'CLAP_PAIRS' && res.transient && res.transient.accepted) {
+          calPairsRef.current.push({
+            peak: res.transient.peak,
+            snrDb: res.transient.snrDb,
+            crestFactor: res.transient.crestFactor,
+            durationMs: res.transient.durationMs,
+            gapMs: res.elapsedPairMs,
+          });
+          if (res.wakeTriggered) {
+            const count = calPairsRef.current.filter((p) => p.gapMs !== null).length;
+            if (count >= 5) {
+              calPhaseRef.current = 'DONE';
+              const rec = computeCalibrationRecommendation(
+                calAmbientRmsRef.current,
+                calAmbientPeaksRef.current,
+                calPairsRef.current,
+              );
+              setCalibrationWizard({
+                phase: 'DONE',
+                ambientSecondsLeft: 0,
+                pairsCollected: count,
+                targetPairs: 5,
+                recommendation: rec,
+              });
+            } else {
+              setCalibrationWizard((prev) => ({ ...prev, pairsCollected: count }));
+            }
+          }
+        }
+
+        diagMutableRef.current.rms = Number(res.rms.toFixed(4));
+        diagMutableRef.current.peak = Number(res.peak.toFixed(4));
+        diagMutableRef.current.noiseFloor = Number(res.noiseFloor.toFixed(4));
+        diagMutableRef.current.snrDb = res.snrDb;
+        diagMutableRef.current.crestFactor = res.crestFactor;
+        diagMutableRef.current.gated = clapDetectorRef.current.isGated();
+        diagMutableRef.current.inCooldown = clapDetectorRef.current.isInCooldown(timestampMs);
+        diagMutableRef.current.lastRejectionReason = res.lastRejectionReason;
+
         if (res.transient) {
-          setLastTransients((prev) => [res.transient!, ...prev].slice(0, 6));
+          setLastTransients((prev) => [res.transient!, ...prev].slice(0, 8));
         }
         if (res.state === 'FIRST_CLAP') {
-          setRuntimeState('FIRST_CLAP');
+          setRuntimeState((prev) => (prev === 'ARMED' ? 'FIRST_CLAP' : prev));
+        } else if (!res.wakeTriggered) {
+          setRuntimeState((prev) => (prev === 'FIRST_CLAP' ? 'ARMED' : prev));
         }
+
         if (res.wakeTriggered) {
           setLastPairGapMs(res.elapsedPairMs);
-          playAckChime(prefs.quiet_mode);
-          if (!testOnlyRef.current) {
-            setTimeout(() => startPushToTalk(), 160);
+          if (testOnlyRef.current) {
+            playAckChime(prefsRef.current.quiet_mode);
+            setTestWakeCount((c) => c + 1);
+          } else {
+            activateAssistant('double_clap');
           }
+        }
+
+        // Throttle high-frequency UI telemetry updates to ~15Hz
+        if (nowPerf - lastUiEmitMsRef.current >= 66 || res.transient || res.wakeTriggered) {
+          lastUiEmitMsRef.current = nowPerf;
+          setMicLevel(Math.min(1, res.rms * 6));
+          setNoiseFloor(res.noiseFloor);
+          setAudioDiagnostics({ ...diagMutableRef.current });
         }
       };
 
-      // Prefer off-UI-thread AudioWorklet when supported; fall back to AnalyserNode
+      const source = ctx.createMediaStreamSource(stream);
+      sourceNodeRef.current = source;
+
+      const startAnalyserFallback = () => {
+        if (myGen !== armGenerationRef.current) return;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        analyserRef.current = analyser;
+        diagMutableRef.current.captureMode = 'analyser';
+        const buf = new Float32Array(analyser.fftSize);
+        const tick = () => {
+          if (myGen !== armGenerationRef.current || !streamRef.current) return;
+          const now = performance.now();
+          if (now - lastAnalyserTsRef.current >= 10) {
+            lastAnalyserTsRef.current = now;
+            analyser.getFloatTimeDomainData(buf);
+            handlePcmFrame(buf, now);
+          }
+          rafRef.current = requestAnimationFrame(tick);
+        };
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
       let workletLoaded = false;
       if (ctx.audioWorklet) {
         try {
           await ctx.audioWorklet.addModule('/worklets/clap-processor.js');
-          const node = new AudioWorkletNode(ctx, 'clap-processor');
+          if (myGen !== armGenerationRef.current) return false;
+          const node = new AudioWorkletNode(ctx, 'clap-processor', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [1],
+          });
+          // Pull the Web Audio graph reliably through a zero-gain sink (strictly silent)
+          const zeroSink = ctx.createGain();
+          zeroSink.gain.value = 0;
           node.port.onmessage = (ev) => {
-            if (ev.data?.samples) handlePcmFrame(ev.data.samples as Float32Array);
+            const payload = ev.data;
+            if (!payload?.samples) return;
+            const sr = typeof payload.sampleRate === 'number' && payload.sampleRate > 0 ? payload.sampleRate : ctx.sampleRate || 48000;
+            const tsMs = typeof payload.sampleIndex === 'number'
+              ? (payload.sampleIndex / sr) * 1000
+              : performance.now();
+            handlePcmFrame(payload.samples as Float32Array, tsMs, typeof payload.frameSeq === 'number' ? payload.frameSeq : undefined);
           };
           source.connect(node);
+          node.connect(zeroSink);
+          zeroSink.connect(ctx.destination);
+          workletNodeRef.current = node;
+          gainSinkRef.current = zeroSink;
+          diagMutableRef.current.captureMode = 'worklet';
           workletLoaded = true;
-        } catch {}
+        } catch (err) {
+          diagMutableRef.current.lastError = `AudioWorklet unavailable (${err instanceof Error ? err.message : 'fallback'}); switching to AnalyserNode.`;
+        }
       }
 
       if (!workletLoaded) {
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        source.connect(analyser);
-        const buf = new Float32Array(analyser.fftSize);
-        const tick = () => {
-          if (!streamRef.current) return;
-          analyser.getFloatTimeDomainData(buf);
-          handlePcmFrame(buf);
-          rafRef.current = requestAnimationFrame(tick);
-        };
-        rafRef.current = requestAnimationFrame(tick);
+        startAnalyserFallback();
+      } else {
+        // Watchdog: if AudioWorklet loads cleanly yet emits 0 frames within 850ms, fall back automatically
+        watchdogTimerRef.current = setTimeout(() => {
+          if (myGen !== armGenerationRef.current || receivedFirstFrame) return;
+          diagMutableRef.current.lastError = 'AudioWorklet yielded 0 frames in 850ms; falling back to AnalyserNode.';
+          try { workletNodeRef.current?.disconnect(); } catch {}
+          try { gainSinkRef.current?.disconnect(); } catch {}
+          workletNodeRef.current = null;
+          gainSinkRef.current = null;
+          startAnalyserFallback();
+        }, 850);
       }
 
-      setRuntimeState('ARMED_IN_BROWSER');
-      if (withConsent && !prefs.consent_mic_background) {
+      const gotFrames = await Promise.race([
+        firstFramePromise,
+        new Promise<boolean>((r) => setTimeout(() => r(receivedFirstFrame), 1900)),
+      ]);
+      if (myGen !== armGenerationRef.current) return false;
+
+      if (!gotFrames) {
+        diagMutableRef.current.lastError = 'Microphone track active but 0 PCM frames arrived within 1.9s.';
+        setAudioDiagnostics({ ...diagMutableRef.current });
+        setRuntimeState('ERROR');
+        return false;
+      }
+
+      setRuntimeState('ARMED');
+      syncWakeWordStandby(true);
+      setAudioDiagnostics({ ...diagMutableRef.current });
+
+      if (withConsent && (!prefsRef.current.consent_mic_background || !prefsRef.current.clap_wake_enabled)) {
         const updated = await jarvisApi.updatePreferences({
           clap_wake_enabled: true,
           consent_mic_background: true,
         }).catch(() => null);
-        if (updated) setPrefs(updated);
+        if (updated) setPrefs({ ...DEFAULT_PREFS, ...updated });
       }
       return true;
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Microphone access failed or denied.';
       setMicPermission('denied');
-      setRuntimeState('STANDBY');
+      diagMutableRef.current.permission = 'denied';
+      diagMutableRef.current.lastError = msg;
+      setAudioDiagnostics({ ...diagMutableRef.current });
+      setRuntimeState('ERROR');
       return false;
     }
-  }, [prefs.consent_mic_background, prefs.quiet_mode, startPushToTalk]);
+  }, [activateAssistant, refreshAudioDevices, stopAudioTracks, syncWakeWordStandby]);
 
-  // Handle browser tab backgrounding / visibility changes honestly
+  const reconnectMicrophone = useCallback(async (): Promise<boolean> => {
+    return armAudioStandby(false, prefsRef.current.preferred_mic_device_id);
+  }, [armAudioStandby]);
+
+  // Tab visibility / OS background suspension handling
   useEffect(() => {
     const onVis = () => {
       if (!streamRef.current) return;
       if (document.hidden) {
         clapDetectorRef.current.setGated(true);
-        setRuntimeState('PAUSED_BY_BROWSER');
+        clapDetectorRef.current.reset();
+        wakeWordRef.current?.stopMonitoring();
+        setRuntimeState('PAUSED');
       } else {
+        clapDetectorRef.current.reset();
         clapDetectorRef.current.setGated(false);
-        audioCtxRef.current?.resume().catch(() => {});
-        setRuntimeState('ARMED_IN_BROWSER');
+        audioCtxRef.current?.resume().then(() => {
+          setRuntimeState(audioCtxRef.current?.state === 'running' ? 'ARMED' : 'PAUSED');
+          syncWakeWordStandby(true);
+        }).catch(() => {
+          setRuntimeState('PAUSED');
+        });
       }
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
+  }, [syncWakeWordStandby]);
 
-  // Keyboard shortcuts: Ctrl+J toggle console, Ctrl+Shift+Space push-to-talk
+  // Global hotkeys: Ctrl+J toggle HUD, Ctrl+Shift+Space push-to-talk
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!user) return;
@@ -616,7 +1314,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         setOpen((prev) => !prev);
       } else if (e.ctrlKey && e.shiftKey && e.code === 'Space') {
         e.preventDefault();
-        startPushToTalk();
+        startPushToTalk(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -633,12 +1331,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     if (decision === 'REJECT') {
       setMessages((prev) => [
         ...prev,
-        { id: `m_${Date.now()}_rej`, role: 'assistant', content: 'Proposal rejected. No financial records were changed.', timestamp: new Date().toISOString() },
+        { id: `m_${Date.now()}_rej`, role: 'assistant', content: 'Proposal cancelled. No financial records were changed.', timestamp: new Date().toISOString() },
       ]);
-      setRuntimeState(streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY');
+      returnToStandbyState();
       return;
     }
-    const summary = String((res.result || {}).summary || 'Approved action committed successfully.');
+    const summary = String((res.result || {}).summary || 'Approved action has been saved.');
     const actions = ((res.result || {}).ui_actions || []) as UIActionDirective[];
     if (actions.length && res.approval?.run_id) {
       await executeUIActions(res.approval.run_id, actions);
@@ -647,9 +1345,14 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       ...prev,
       { id: `m_${Date.now()}_ok`, role: 'assistant', content: summary, run_id: res.approval?.run_id, timestamp: new Date().toISOString(), status: 'COMPLETED' },
     ]);
-    setRuntimeState(streamRef.current ? 'ARMED_IN_BROWSER' : 'STANDBY');
-    speakIfEnabled(summary);
-  }, [executeUIActions, speakIfEnabled]);
+    speakAndThen(summary, () => {
+      if (activeConversationRef.current && sttRef.current?.isSupported()) {
+        startPushToTalk(true);
+      } else {
+        returnToStandbyState();
+      }
+    });
+  }, [executeUIActions, returnToStandbyState, speakAndThen, startPushToTalk]);
 
   const cancelActiveRun = useCallback(async () => {
     stopSpeechAndMic();
@@ -666,14 +1369,19 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
   const updatePrefs = useCallback(async (partial: Partial<JarvisPreferences>) => {
     const updated = await jarvisApi.updatePreferences(partial);
-    setPrefs(updated);
+    const merged = { ...DEFAULT_PREFS, ...updated };
+    setPrefs(merged);
+    prefsRef.current = merged;
     clapDetectorRef.current.updateConfig({
-      sensitivity: updated.sensitivity,
-      minClapIntervalMs: updated.min_clap_interval_ms,
-      maxClapIntervalMs: updated.max_clap_interval_ms,
-      cooldownMs: updated.cooldown_ms,
+      sensitivity: merged.sensitivity,
+      minClapIntervalMs: merged.min_clap_interval_ms,
+      maxClapIntervalMs: merged.max_clap_interval_ms,
+      cooldownMs: merged.cooldown_ms,
     });
-  }, []);
+    if (streamRef.current) {
+      syncWakeWordStandby(Boolean(merged.wake_word_enabled && merged.consent_mic_background));
+    }
+  }, [syncWakeWordStandby]);
 
   const clearConversation = useCallback(async () => {
     if (threadId) {
@@ -685,6 +1393,21 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setEvents([]);
   }, [threadId]);
 
+  const exportAudioDiagnosticsJson = useCallback((): string => {
+    return JSON.stringify(
+      {
+        exported_at: new Date().toISOString(),
+        privacy_note: 'No raw microphone PCM audio is included in this diagnostics snapshot.',
+        runtime_state: runtimeState,
+        detector_config: clapDetectorRef.current.getConfig(),
+        diagnostics: diagMutableRef.current,
+        recent_transients: lastTransients,
+      },
+      null,
+      2,
+    );
+  }, [lastTransients, runtimeState]);
+
   const value = useMemo<JarvisContextValue>(() => ({
     open,
     setOpen,
@@ -694,6 +1417,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     noiseFloor,
     lastTransients,
     lastPairGapMs,
+    testWakeCount,
     calibrationTestOnly,
     setCalibrationTestOnly,
     interimTranscript,
@@ -710,24 +1434,36 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setFrontendFilters,
     selectedRecord,
     setSelectedRecord,
+    audioDiagnostics,
+    audioInputDevices,
+    calibrationWizard,
     registerPageAdapter,
     submitCommand,
+    activateAssistant,
     decideApproval,
     cancelActiveRun,
     stopSpeechAndMic,
-    startPushToTalk,
+    startPushToTalk: () => startPushToTalk(false),
     armAudioStandby,
+    reconnectMicrophone,
+    refreshAudioDevices,
     disarmAudioStandby,
+    startCalibrationWizard,
+    cancelCalibrationWizard,
+    applyCalibrationRecommendation,
+    exportAudioDiagnosticsJson,
     updatePrefs,
     refreshProactive,
     clearConversation,
   }), [
     open, runtimeState, micPermission, micLevel, noiseFloor, lastTransients,
-    lastPairGapMs, calibrationTestOnly, interimTranscript, messages, events,
+    lastPairGapMs, testWakeCount, calibrationTestOnly, interimTranscript, messages, events,
     activeRunId, approvals, proactiveAlerts, prefs, capabilities, activeOrgId,
-    frontendFilters, selectedRecord, registerPageAdapter, submitCommand,
-    decideApproval, cancelActiveRun, stopSpeechAndMic, startPushToTalk,
-    armAudioStandby, disarmAudioStandby, updatePrefs, refreshProactive, clearConversation,
+    frontendFilters, selectedRecord, audioDiagnostics, audioInputDevices, calibrationWizard,
+    registerPageAdapter, submitCommand, activateAssistant, decideApproval, cancelActiveRun,
+    stopSpeechAndMic, startPushToTalk, armAudioStandby, reconnectMicrophone,
+    refreshAudioDevices, disarmAudioStandby, startCalibrationWizard, cancelCalibrationWizard,
+    applyCalibrationRecommendation, exportAudioDiagnosticsJson, updatePrefs, refreshProactive, clearConversation,
   ]);
 
   return (

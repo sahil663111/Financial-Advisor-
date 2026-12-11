@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { indSubscriptions as api } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, formatDate, CATEGORY_EMOJI } from '@/lib/utils';
 import {
   Repeat, Plus, Trash2, CheckCircle, CalendarClock,
@@ -11,6 +12,7 @@ import {
 const CATEGORIES = ['BILLS', 'ENTERTAINMENT', 'SHOPPING', 'EDUCATION', 'MEDICAL', 'INVESTMENT', 'RENT', 'OTHER'];
 
 export default function SubscriptionsPage() {
+  const { registerPageAdapter } = useJarvis();
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
@@ -36,6 +38,31 @@ export default function SubscriptionsPage() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'subscriptions',
+      supportedActions: ['openModal', 'fillForm', 'refresh', 'getContext'],
+      openModal: (modalId) => {
+        if (modalId === 'add_subscription') {
+          setShowModal(true);
+          return true;
+        }
+        return false;
+      },
+      fillForm: (fields) => {
+        setForm((p) => ({
+          ...p,
+          name: fields.name ? String(fields.name) : p.name,
+          amount: fields.amount ? String(fields.amount) : p.amount,
+        }));
+        setShowModal(true);
+        return true;
+      },
+      refresh: load,
+      getContext: () => ({ page_key: 'subscriptions' }),
+    });
+  }, [registerPageAdapter, load]);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();

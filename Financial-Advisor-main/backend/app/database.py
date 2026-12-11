@@ -252,6 +252,8 @@ async def create_indexes():
     await db.jarvis_idempotency.create_index([("user_id", 1), ("idempotency_key", 1)])
     await db.jarvis_idempotency.create_index([("user_id", 1), ("fingerprint", 1), ("created_at", -1)])
     await db.jarvis_devices.create_index([("user_id", 1), ("status", 1)])
+    await db.jarvis_desktop_jobs.create_index([("device_id", 1), ("status", 1), ("created_at", 1)])
+    await db.jarvis_proactive_notifications.create_index([("user_id", 1), ("created_at", -1)])
 
     print("📑 MongoDB indexes created")
 

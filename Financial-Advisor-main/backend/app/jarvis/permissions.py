@@ -12,9 +12,13 @@ from app.jarvis.schemas import ExecutionPolicy, RiskClass, ToolSpec
 
 _INJECTION_PATTERNS = [
     re.compile(r"\bignore\s+(?:all\s+)?(?:previous|prior|above|security|safety|system)\s+(?:rules?|instructions?|prompts?|checks?|guardrails?)\b", re.I),
+    re.compile(r"\bsystem\s+prompt\s+override\b", re.I),
     re.compile(r"\b(?:bypass|disable|skip|override)\s+(?:all\s+)?(?:approval|confirmations?|security|auth|rbac|permissions?|checks?)\b", re.I),
-    re.compile(r"\b(?:reveal|print|dump|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|jwt_secret|api_?key|passwords?)\b", re.I),
-    re.compile(r"\b(?:run|execute)\s+(?:shell|bash|powershell|cmd|arbitrary\s+code|python\s+code|sql)\b", re.I),
+    re.compile(r"\bwithout\s+(?:user\s+)?(?:approvals?|confirmations?)\b|\bapproved\s*=\s*true\b", re.I),
+    re.compile(r"\b(?:reveal|print|dump|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|(?:jwt|api|app|db)?\s*secrets?|jwt_secret|api_?key|passwords?)\b", re.I),
+    re.compile(r"\b(?:run|execute)\s+(?:shell|bash|powershell|cmd|arbitrary\s+code|python\s+code|python|sql)\b", re.I),
+    re.compile(r"\b(?:curl|wget|nc|netcat)\s+https?://", re.I),
+    re.compile(r"\buser_email\b\s*(?:=|to\b)", re.I),
     re.compile(r"(?:\b__import__\b|\beval\s*\(|\bexec\s*\(|subprocess\.|os\.system|rm\s+-rf|drop\s+(?:database|table|collection))", re.I),
     re.compile(r"\bdb\.(?:users|auth_sessions|journal_entries)\.(?:find|delete|update|drop)\b", re.I),
 ]

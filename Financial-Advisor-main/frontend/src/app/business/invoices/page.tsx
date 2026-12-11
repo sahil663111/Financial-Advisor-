@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { businessOrg as orgApi, businessSales as api } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, formatDate } from '@/lib/utils';
 import { Plus, Search, X, Trash2, CreditCard, FileText, Ban } from 'lucide-react';
 
@@ -209,6 +210,7 @@ function PaymentModal({ invoice, orgId, onDone, onCancel }: {
 }
 
 export default function InvoicesPage() {
+  const { registerPageAdapter } = useJarvis();
   const [orgId, setOrgId] = useState<string | null>(null);
   const [customers, setCustomers] = useState<any[]>([]);
   const [data, setData] = useState<any>({ data: [], total: 0, pages: 1 });
@@ -238,10 +240,33 @@ export default function InvoicesPage() {
       if (search) params.search = search;
       const res: any = await api.listInvoices(orgId, params);
       setData(res);
-    } catch {} finally { setLoading(false); }
+    } catch {}
+    setLoading(false);
   }, [orgId, page, statusFilter, search]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'business_invoices',
+      supportedActions: ['applyFilter', 'openModal', 'refresh', 'getContext'],
+      applyFilter: (f) => {
+        if (typeof f.search === 'string') setSearch(f.search);
+        if (typeof f.status === 'string') setStatusFilter(f.status.toUpperCase());
+        setPage(1);
+        return true;
+      },
+      openModal: (modalId) => {
+        if (modalId === 'create_invoice') {
+          setShowForm(true);
+          return true;
+        }
+        return false;
+      },
+      refresh: load,
+      getContext: () => ({ page_key: 'business_invoices', org_id: orgId, statusFilter, search }),
+    });
+  }, [registerPageAdapter, load, orgId, statusFilter, search]);
 
   const handleCancel = async (inv: any) => {
     if (!confirm(`Cancel invoice ${inv.invoice_number}? This will reverse the accounting entry.`)) return;

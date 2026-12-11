@@ -10,18 +10,19 @@ import { Plus, Search, Trash2, Edit3, AlertTriangle, ChevronLeft, ChevronRight }
 const CATEGORIES = ['FOOD', 'TRAVEL', 'SHOPPING', 'BILLS', 'RENT', 'EMI', 'MEDICAL', 'EDUCATION', 'ENTERTAINMENT', 'INVESTMENT', 'OTHER'];
 const PAYMENT_METHODS = ['UPI', 'CARD', 'NETBANKING', 'CASH', 'OTHER'];
 
-function ExpenseForm({ expense, onSave, onCancel }: {
+function ExpenseForm({ expense, prefill, onSave, onCancel }: {
   expense?: Expense;
-  onSave: (data: any) => Promise<void>;
+  prefill?: Record<string, unknown>;
+  onSave: (data: Record<string, unknown>) => Promise<void>;
   onCancel: () => void;
 }) {
   const [form, setForm] = useState({
-    amount: expense?.amount || '',
-    category: expense?.category || 'FOOD',
-    description: expense?.description || '',
-    date: expense?.date ? expense.date.substring(0, 10) : new Date().toISOString().substring(0, 10),
-    payment_method: expense?.payment_method || 'UPI',
-    merchant: expense?.merchant || '',
+    amount: expense?.amount || (prefill?.amount ? String(prefill.amount) : ''),
+    category: expense?.category || (prefill?.category ? String(prefill.category).toUpperCase() : 'FOOD'),
+    description: expense?.description || (prefill?.description ? String(prefill.description) : ''),
+    date: expense?.date ? expense.date.substring(0, 10) : (prefill?.date ? String(prefill.date).slice(0, 10) : new Date().toISOString().substring(0, 10)),
+    payment_method: expense?.payment_method || (prefill?.payment_method ? String(prefill.payment_method).toUpperCase() : 'UPI'),
+    merchant: expense?.merchant || (prefill?.merchant ? String(prefill.merchant) : ''),
   });
   const [saving, setSaving] = useState(false);
   const [classifying, setClassifying] = useState(false);
@@ -31,7 +32,7 @@ function ExpenseForm({ expense, onSave, onCancel }: {
     if (!form.description) return;
     setClassifying(true);
     try {
-      const result: any = await expensesApi.classify(form.description);
+      const result = await expensesApi.classify(form.description) as { category: string; confidence: number; needs_review?: boolean; source?: string };
       setMlPrediction(result);
       setForm(prev => ({ ...prev, category: result.category }));
     } catch {}
@@ -89,13 +90,13 @@ function ExpenseForm({ expense, onSave, onCancel }: {
       <div className="grid grid-cols-2 gap-4">
         <div>
           <label className="input-label">Category</label>
-          <select className="select" value={form.category} onChange={e => setForm(p => ({ ...p, category: e.target.value as any }))}>
+          <select className="select" value={form.category} onChange={e => setForm(p => ({ ...p, category: e.target.value as Expense['category'] }))}>
             {CATEGORIES.map(c => <option key={c} value={c}>{CATEGORY_EMOJI[c]} {c}</option>)}
           </select>
         </div>
         <div>
           <label className="input-label">Payment Method</label>
-          <select className="select" value={form.payment_method} onChange={e => setForm(p => ({ ...p, payment_method: e.target.value as any }))}>
+          <select className="select" value={form.payment_method} onChange={e => setForm(p => ({ ...p, payment_method: e.target.value as Expense['payment_method'] }))}>
             {PAYMENT_METHODS.map(m => <option key={m} value={m}>{m}</option>)}
           </select>
         </div>
@@ -119,6 +120,8 @@ export default function ExpensesPage() {
   const [data, setData] = useState<ExpenseListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [prefillData, setPrefillData] = useState<Record<string, unknown> | undefined>(undefined);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [editExpense, setEditExpense] = useState<Expense | null>(null);
   const [search, setSearch] = useState(() =>
     typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('search') || '') : '',
@@ -137,18 +140,21 @@ export default function ExpensesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const params: any = { page, limit: 20 };
+      const params: Record<string, string | number> = { page, limit: 20 };
       if (search) params.search = search;
       if (category) params.category = category;
       if (startDate) params.start_date = new Date(startDate).toISOString();
       if (endDate) params.end_date = new Date(`${endDate}T23:59:59`).toISOString();
-      const result: any = await expensesApi.list(params);
+      const result = await expensesApi.list(params) as ExpenseListResponse;
       setData(result);
     } catch {}
     setLoading(false);
   }, [page, search, category, startDate, endDate]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = setTimeout(() => { void load(); }, 0);
+    return () => clearTimeout(t);
+  }, [load]);
 
   useEffect(() => {
     setFrontendFilters({
@@ -160,34 +166,55 @@ export default function ExpensesPage() {
   }, [category, search, startDate, endDate, setFrontendFilters]);
 
   useEffect(() => {
+    const applyDateAndFilter = (f: Record<string, unknown>) => {
+      if (typeof f.category === 'string') setCategory(f.category.toUpperCase());
+      if (typeof f.search === 'string') setSearch(f.search);
+      if (typeof f.start_date === 'string') setStartDate(f.start_date.slice(0, 10));
+      if (typeof f.end_date === 'string') setEndDate(f.end_date.slice(0, 10));
+      setPage(1);
+      return true;
+    };
     return registerPageAdapter({
       pageKey: 'expenses',
-      applyFilter: (f) => {
-        if (typeof f.category === 'string') setCategory(f.category.toUpperCase());
-        if (typeof f.search === 'string') setSearch(f.search);
-        if (typeof f.start_date === 'string') setStartDate(f.start_date.slice(0, 10));
-        if (typeof f.end_date === 'string') setEndDate(f.end_date.slice(0, 10));
-        setPage(1);
-        return true;
-      },
-      openModal: (modalId) => {
+      supportedActions: ['applyFilter', 'applyDateRange', 'openModal', 'fillForm', 'highlight', 'refresh', 'getContext'],
+      applyFilter: applyDateAndFilter,
+      applyDateRange: applyDateAndFilter,
+      openModal: (modalId, prefill) => {
         if (modalId === 'add_expense') {
+          setPrefillData(prefill);
           setShowForm(true);
           return true;
         }
         return false;
       },
+      fillForm: (fields) => {
+        setPrefillData(fields);
+        setShowForm(true);
+        return true;
+      },
+      highlight: (targetId) => {
+        const rows = data?.data || [];
+        if (targetId === 'biggest_transaction' && rows.length > 0) {
+          const maxRow = rows.reduce((best, cur) => (cur.amount > best.amount ? cur : best), rows[0]);
+          setHighlightedId(maxRow._id);
+          setTimeout(() => setHighlightedId(null), 5000);
+          return true;
+        }
+        return false;
+      },
+      getContext: () => ({ page_key: 'expenses', category, search, start_date: startDate, end_date: endDate, count: data?.data?.length || 0 }),
       refresh: load,
     });
-  }, [registerPageAdapter, load]);
+  }, [registerPageAdapter, load, data, category, search, startDate, endDate]);
 
-  const handleCreate = async (formData: any) => {
+  const handleCreate = async (formData: Record<string, unknown>) => {
     await expensesApi.create(formData);
     setShowForm(false);
+    setPrefillData(undefined);
     load();
   };
 
-  const handleUpdate = async (formData: any) => {
+  const handleUpdate = async (formData: Record<string, unknown>) => {
     if (!editExpense) return;
     await expensesApi.update(editExpense._id, formData);
     setEditExpense(null);
@@ -219,8 +246,9 @@ export default function ExpensesPage() {
             <h2 className="text-lg font-semibold text-white mb-4">{editExpense ? 'Edit Expense' : 'Add Expense'}</h2>
             <ExpenseForm
               expense={editExpense || undefined}
+              prefill={editExpense ? undefined : prefillData}
               onSave={editExpense ? handleUpdate : handleCreate}
-              onCancel={() => { setShowForm(false); setEditExpense(null); }}
+              onCancel={() => { setShowForm(false); setEditExpense(null); setPrefillData(undefined); }}
             />
           </div>
         </div>
@@ -287,7 +315,11 @@ export default function ExpensesPage() {
               </thead>
               <tbody>
                 {data.data.map((expense) => (
-                  <tr key={expense._id} className={expense.is_anomaly ? 'bg-amber-500/5' : ''}>
+                  <tr
+                    key={expense._id}
+                    data-jarvis-target={highlightedId === expense._id ? 'biggest_transaction' : undefined}
+                    className={`${expense.is_anomaly ? 'bg-amber-500/5' : ''} ${highlightedId === expense._id ? 'ring-2 ring-cyan-400 bg-cyan-500/15' : ''}`}
+                  >
                     <td>
                       <div className="flex items-center gap-2">
                         <span className="text-lg">{CATEGORY_EMOJI[expense.category]}</span>

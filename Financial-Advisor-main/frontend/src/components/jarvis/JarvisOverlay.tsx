@@ -32,11 +32,11 @@ import {
 } from 'lucide-react';
 
 const QUICK_COMMANDS = [
+  'Hi Jarvis',
+  'What can you do?',
   'Open expenses and show only food from last month',
-  'How much did I spend this month?',
   'Compare monthly spending with last month',
-  'Can I withdraw ₹40k for 6 months if sales fall 15%?',
-  'Show my company high-risk invoices',
+  'Can I hire 2 people at ₹30k each for 6 months if sales fall 15%?',
 ];
 
 export default function JarvisOverlay() {
@@ -118,11 +118,11 @@ export default function JarvisOverlay() {
             </div>
 
             <div className="flex items-center gap-1.5">
-              {(runtimeState === 'LISTENING' || runtimeState === 'SPEAKING' || runtimeState === 'THINKING') && (
+              {(['LISTENING', 'SPEAKING', 'GREETING', 'ACTIVATING', 'THINKING', 'EXECUTING'] as string[]).includes(runtimeState) && (
                 <button
                   type="button"
-                  onClick={cancelActiveRun}
-                  title="Stop / Cancel"
+                  onClick={() => (runtimeState === 'SPEAKING' || runtimeState === 'GREETING' || runtimeState === 'LISTENING') ? stopSpeechAndMic() : cancelActiveRun()}
+                  title="Stop / Barge-in"
                   className="px-2 py-1 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-300 text-[11px] flex items-center gap-1 cursor-pointer"
                 >
                   <Square size={11} /> Stop
@@ -154,7 +154,7 @@ export default function JarvisOverlay() {
               { id: 'approvals', label: `Approvals${approvals.length ? ` (${approvals.length})` : ''}` },
               { id: 'timeline', label: 'Timeline' },
               { id: 'alerts', label: `Alerts${proactiveAlerts.length ? ` (${proactiveAlerts.length})` : ''}` },
-              { id: 'calibration', label: 'Voice & Claps' },
+              { id: 'calibration', label: 'Voice & Diag' },
             ].map((t) => (
               <button
                 key={t.id}
@@ -383,8 +383,13 @@ export default function JarvisOverlay() {
                 ) : (
                   proactiveAlerts.map((al, idx) => (
                     <div key={idx} className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-xs">
-                      <div className="flex items-center gap-1.5 font-semibold text-amber-300">
-                        <AlertTriangle size={13} /> {al.title}
+                      <div className="flex items-center justify-between gap-1.5 font-semibold text-amber-300">
+                        <span className="flex items-center gap-1.5"><AlertTriangle size={13} /> {al.title}</span>
+                        {al.quiet_hours_suppressed && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                            Quiet hours
+                          </span>
+                        )}
                       </div>
                       <p className="text-slate-300 text-[11px]">{al.message}</p>
                     </div>

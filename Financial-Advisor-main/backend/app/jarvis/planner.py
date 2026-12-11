@@ -1,9 +1,11 @@
 """
-JARVIS Hybrid Planner: Fast-Path Deterministic Intent/Entity Planner
-+ Multi-Turn Reference Resolution + Optional Structured LLM Planner.
-
-All tool names and arguments emitted by the planner are validated strictly
-against `TOOL_REGISTRY` Pydantic schemas (`extra="forbid"`).
+JARVIS Hybrid Conversational & Task Planner.
+Combines:
+  1. First-class typed Dialogue Supervision (GREETING, SMALL_TALK, FINANCIAL_ADVICE,
+     EXPLAIN_SCREEN, SLEEP, CANCEL, HELP, CLARIFICATION, UNSUPPORTED, FOLLOW_UP, CORRECTION, TASK_REQUEST)
+  2. Fast deterministic intent/entity routing (never invoking financial tools for greetings/dialogue)
+  3. Multi-turn context & suggested-budget resolution
+  4. Optional structured LLM planner validated strictly against `TOOL_REGISTRY` (`extra="forbid"`)
 """
 from datetime import datetime
 import json
@@ -12,8 +14,13 @@ from typing import Any, Optional
 
 from app.config import settings
 from app.individual.ai_lab.langgraph_advisor import _extract_twin_query_params
-from app.individual.ai_lab.nlp_engine import parse_financial_text, _extract_amount
-from app.jarvis.schemas import ExecutionPlan, FrontendContextEnvelope, PlannedStep
+from app.individual.ai_lab.nlp_engine import _extract_amount, parse_financial_text
+from app.jarvis.schemas import (
+    DialogueDecisionType,
+    ExecutionPlan,
+    FrontendContextEnvelope,
+    PlannedStep,
+)
 from app.jarvis.tools.registry import ROUTE_MAP, get_tool, resolve_date_preset
 from app.models.expense import ExpenseCategory
 from app.utils.llm import generate_text, strip_json_fences
@@ -111,25 +118,172 @@ def _extract_number_or_word(text: str) -> Optional[float]:
     return None
 
 
+def _user_first_name(user: Optional[dict[str, Any]], user_prefs: Optional[dict[str, Any]]) -> str:
+    raw = ""
+    if user_prefs and user_prefs.get("preferred_name"):
+        raw = str(user_prefs["preferred_name"]).strip()
+    elif user and user.get("full_name"):
+        raw = str(user["full_name"]).strip()
+    if not raw:
+        return ""
+    return raw.split()[0]
+
+
+def _local_day_period(timezone_name: Optional[str]) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        hr = datetime.now(ZoneInfo(timezone_name or "Asia/Kolkata")).hour
+    except Exception:
+        hr = datetime.now().hour
+    return "morning" if hr < 12 else ("afternoon" if hr < 17 else "evening")
+
+
 def build_deterministic_plan(
     *,
     raw_text: str,
     context: FrontendContextEnvelope,
     thread_context: dict[str, Any],
     feedback_rows: list[dict] | None = None,
+    user: Optional[dict[str, Any]] = None,
+    user_prefs: Optional[dict[str, Any]] = None,
 ) -> Optional[ExecutionPlan]:
-    text = strip_wake_prefix(raw_text)
+    raw_clean = (raw_text or "").strip()
+    text = strip_wake_prefix(raw_clean)
     q = text.lower().strip()
+    q_clean = re.sub(r"[?!.,]+$", "", q).strip()
     turn_state = thread_context.get("turn_state") or {}
+    first_name = _user_first_name(user, user_prefs)
+    name_suffix = f", {first_name}" if first_name else ""
+    day_period = _local_day_period(context.timezone)
 
-    # 1. Conversational sleep / stop / close
-    if re.fullmatch(r"(?:go to sleep|sleep|standby|close|minimize|dismiss|stop listening|shut down)", q):
+    # ── 1. Conversational Greetings, Social & Lifecycle Controls (NEVER emit financial tools) ──
+    if re.fullmatch(
+        r"(?:hi(?:\s+there)?|hello(?:\s+there)?|hey(?:\s+there)?|yo|good\s+(?:morning|afternoon|evening)|namaste|are\s+you\s+(?:there|awake|ready|listening)|(?:hey|ok|hi(?:\s+there)?|hello(?:\s+there)?)\s+jarvis|jarvis)",
+        q_clean,
+    ):
+        msg = f"Good {day_period}{name_suffix}. I'm here and ready to help with your finances or navigate Financial OS. How's your {day_period} going?"
         return ExecutionPlan(
-            intent="control_standby",
-            steps=[PlannedStep(step_id="s1", tool="ui.close_overlay", arguments={}, rationale="Return JARVIS to standby.")],
+            intent="dialogue_greeting",
+            dialogue_mode=DialogueDecisionType.GREETING,
+            direct_response=msg,
+            spoken_response=f"Good {day_period}{name_suffix}. How can I help you today?",
+            expecting_follow_up=True,
+            steps=[],
         )
 
-    # 2. Privacy & Theme UI controls
+    if re.fullmatch(
+        r"(?:how\s+are\s+you(?:\s+doing)?|how's\s+it\s+going|thank\s*you(?:\s+jarvis)?|thanks(?:\s+jarvis)?|appreciate\s+it|who\s+are\s+you|good\s+job|nice\s+work|great|cool)",
+        q_clean,
+    ):
+        if "thank" in q_clean or "appreciate" in q_clean:
+            msg = f"You're welcome{name_suffix}. Let me know if you'd like to check anything else."
+        elif "who are you" in q_clean:
+            msg = "I'm JARVIS, your voice and text Financial OS assistant. I can answer questions from your real financial data, explain options, navigate pages, and stage sensitive actions for your approval."
+        else:
+            msg = f"Ready to help{name_suffix}. What would you like to review or work on?"
+        return ExecutionPlan(
+            intent="dialogue_small_talk",
+            dialogue_mode=DialogueDecisionType.SMALL_TALK,
+            direct_response=msg,
+            spoken_response=msg,
+            expecting_follow_up=True,
+            steps=[],
+        )
+
+    # Sleep vs Turn Off Mic vs Stop Talking
+    if any(k in q_clean for k in ("turn off microphone", "turn off mic", "disable mic", "disable microphone", "mic off", "mute mic")):
+        return ExecutionPlan(
+            intent="control_mic_off",
+            dialogue_mode=DialogueDecisionType.SLEEP,
+            expecting_follow_up=False,
+            steps=[PlannedStep(step_id="s1", tool="ui.disarm_mic", arguments={}, rationale="Turn off all microphone capture.")],
+        )
+
+    if re.search(r"\b(?:go\s+to\s+sleep|return\s+to\s+standby|standby|dismiss|shut\s+down|close\s+jarvis)\b", q_clean) or q_clean in ("sleep", "close", "minimize", "that's all thanks", "that is all"):
+        return ExecutionPlan(
+            intent="control_standby",
+            dialogue_mode=DialogueDecisionType.SLEEP,
+            direct_response="You're welcome. I'll return to armed standby.",
+            spoken_response="Returning to standby.",
+            expecting_follow_up=False,
+            steps=[PlannedStep(step_id="s1", tool="ui.close_overlay", arguments={}, rationale="Return JARVIS to armed standby.")],
+        )
+
+    if re.fullmatch(r"(?:stop|stop\s+talking|stop\s+speaking|be\s+quiet|cancel|never\s+mind|nevermind)", q_clean):
+        return ExecutionPlan(
+            intent="control_stop_speech",
+            dialogue_mode=DialogueDecisionType.CANCEL,
+            direct_response="Stopped. Tell me whenever you want to pick up again.",
+            spoken_response="Stopped.",
+            expecting_follow_up=False,
+            steps=[],
+        )
+
+    if any(k in q_clean for k in ("what can you do", "your capabilities", "help me understand what you do")) or q_clean == "help":
+        return ExecutionPlan(
+            intent="capabilities_help",
+            dialogue_mode=DialogueDecisionType.HELP,
+            steps=[PlannedStep(step_id="s1", tool="system.capabilities_summary", arguments={}, rationale="Inspect user/device enabled capabilities.")],
+        )
+
+    if any(k in q_clean for k in ("what am i looking at", "explain this screen", "explain this page", "what's on my screen")):
+        filter_str = f" Active filters: {context.filters}." if context.filters else ""
+        org_str = f" Active business org ID ending in {context.active_org_id[-6:]}." if context.active_org_id else ""
+        msg = f"You're currently on '{context.page_key}' ({context.current_path}).{filter_str}{org_str} Ask me to filter records, compare months, or open another page anytime."
+        return ExecutionPlan(
+            intent="explain_screen",
+            dialogue_mode=DialogueDecisionType.EXPLAIN_SCREEN,
+            direct_response=msg,
+            spoken_response=msg,
+            expecting_follow_up=True,
+            steps=[],
+        )
+
+    if any(k in q_clean for k in ("what were you doing", "current task", "pending action", "status of my request")):
+        pending = turn_state.get("pending_proposal")
+        last_dom = turn_state.get("last_domain")
+        if pending:
+            msg = f"You have a pending confirmation proposal for {pending.get('tool_name')} ({pending.get('arguments')}). You can approve, edit, or reject it on screen."
+        elif last_dom:
+            msg = f"In our last step we were reviewing your {last_dom} data. What would you like to check next?"
+        else:
+            msg = "I'm idle right now with no pending background operations."
+        return ExecutionPlan(
+            intent="status_summary",
+            dialogue_mode=DialogueDecisionType.GENERAL_QUESTION,
+            direct_response=msg,
+            spoken_response=msg,
+            steps=[],
+        )
+
+    # Preference persistence ("Remember that I prefer short answers")
+    if re.search(r"\b(?:remember|prefer|always give)\b", q_clean) and any(w in q_clean for w in ("short", "concise", "brief", "detailed", "balanced", "call me")):
+        pref_args: dict[str, Any] = {}
+        if any(w in q_clean for w in ("short", "concise", "brief")):
+            pref_args["verbosity"] = "CONCISE"
+        elif "detailed" in q_clean:
+            pref_args["verbosity"] = "DETAILED"
+        m_call = re.search(r"call me ([a-zA-Z]{2,30})", text, re.I)
+        if m_call:
+            pref_args["preferred_name"] = m_call.group(1).strip()
+        if pref_args:
+            return ExecutionPlan(
+                intent="update_preferences",
+                dialogue_mode=DialogueDecisionType.TASK_REQUEST,
+                steps=[PlannedStep(step_id="s1", tool="preference.update", arguments=pref_args, rationale="Persist explicit user communication preference.")],
+            )
+
+    if any(k in q_clean for k in ("forget this conversation", "clear this conversation", "delete this conversation")):
+        msg = "Use the trash icon at the top of this console (or confirm deletion) to clear this conversation thread from active memory. Note: compliance audit logs for committed financial actions are retained per policy."
+        return ExecutionPlan(
+            intent="forget_conversation_info",
+            dialogue_mode=DialogueDecisionType.TASK_REQUEST,
+            direct_response=msg,
+            spoken_response=msg,
+            steps=[],
+        )
+
+    # ── 2. Privacy & Theme UI controls ──
     if "privacy" in q and any(w in q for w in ("on", "enable", "hide", "blur", "mask", "off", "disable", "show")):
         enable = not any(w in q for w in ("off", "disable", "unhide", "unmask"))
         return ExecutionPlan(
@@ -152,7 +306,7 @@ def build_deterministic_plan(
                 steps=[PlannedStep(step_id="s1", tool="ui.set_theme", arguments=args, rationale="Adjust UI theme.")],
             )
 
-    # 3. Conversational correction to previous pending proposal ("Actually, make it ₹550")
+    # ── 3. Conversational correction to previous pending proposal ("Actually, make it ₹550") ──
     if re.search(r"^(?:actually|wait|sorry|no|change|make|update)\b", q) and turn_state.get("pending_proposal"):
         prop = turn_state["pending_proposal"]
         new_amt, _ = _extract_amount(text)
@@ -173,6 +327,7 @@ def build_deterministic_plan(
                 updated_args["target_amount"] = float(new_amt)
             return ExecutionPlan(
                 intent="correct_pending_proposal",
+                dialogue_mode=DialogueDecisionType.CORRECTION,
                 steps=[
                     PlannedStep(
                         step_id="s1",
@@ -183,7 +338,7 @@ def build_deterministic_plan(
                 ],
             )
 
-    # 4. Desktop companion commands (explicit allowlist only)
+    # ── 4. Desktop companion commands (explicit allowlist only) ──
     if any(k in q for k in ("on my pc", "on desktop", "calculator", "notepad")):
         if "calculator" in q:
             return ExecutionPlan(
@@ -196,13 +351,76 @@ def build_deterministic_plan(
                 steps=[PlannedStep(step_id="s1", tool="desktop.open_app", arguments={"app_id": "notepad"}, rationale="Open Notepad via paired companion.")],
             )
 
-    # 5. Proactive alert rule creation ("Tell me if my cash runway drops below two months")
+    # ── 5. Explicit Non-Mutating Financial Advice & Coaching ──
+    if (
+        any(k in q_clean for k in ("worried", "spending too much", "overspending", "what should i do", "help me reduce", "should i reduce", "could we do something about"))
+        and not re.search(r"\b(?:set\s+the\s+suggested|create\s+a\s+budget|set\s+it\s+to)\b", q_clean)
+    ):
+        if "subscription" in q_clean:
+            return ExecutionPlan(
+                intent="advise_subscriptions",
+                dialogue_mode=DialogueDecisionType.FINANCIAL_ADVICE,
+                steps=[PlannedStep(step_id="s1", tool="subscription.list", arguments={}, rationale="Inspect active recurring subscriptions to advise cleanly without mutating.")],
+            )
+        cat = _detect_category(q_clean)
+        pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%", q_clean)
+        intent_name = "advise_budget_reduction" if pct_match or "reduce" in q_clean else "advise_spending"
+        return ExecutionPlan(
+            intent=intent_name,
+            dialogue_mode=DialogueDecisionType.FINANCIAL_ADVICE,
+            steps=[PlannedStep(step_id="s1", tool="expense.summary", arguments={"period_label": _detect_date_preset(q_clean) or "this_month", "category": cat}, rationale="Review real spending totals before offering advice.")],
+        )
+
+    # "Set the suggested food budget" (commits prior advice suggestion into approval proposal)
+    if ("suggested" in q_clean and "budget" in q_clean) and turn_state.get("suggested_budget"):
+        sb = turn_state["suggested_budget"]
+        return ExecutionPlan(
+            intent="create_budget",
+            dialogue_mode=DialogueDecisionType.TASK_REQUEST,
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="budget.commit_upsert",
+                    arguments={
+                        "category": sb["category"],
+                        "monthly_limit": float(sb["monthly_limit"]),
+                        "alert_threshold_pct": 80.0,
+                    },
+                    rationale="Stage suggested category budget for user confirmation.",
+                )
+            ],
+        )
+
+    # Ambiguous affordability ("Can I afford this?" without purchase amount)
+    if re.search(r"\bcan i afford (?:this|it|that)\b", q_clean) and _extract_amount(text)[0] is None:
+        return ExecutionPlan(
+            intent="clarify_affordability",
+            dialogue_mode=DialogueDecisionType.CLARIFICATION,
+            clarification_needed=True,
+            clarification_question="Which purchase and approximate ₹ amount are you considering? Once you share that, I can check it against your cash flow and goals.",
+        )
+
+    # Unsupported outbound money transfers / live equity trades / non-financial tasks
+    if re.search(r"\b(?:send|transfer|wire|upi)\s+(?:₹|rs\.?|inr)?\s*\d+.*\bto\b", q_clean) or any(
+        k in q_clean for k in ("buy bitcoin", "buy stock", "predict next week", "lottery", "weather forecast")
+    ):
+        msg = "I can't execute direct money transfers, external UPI payouts, or live stock/crypto orders—Financial OS keeps payment transfers out of autonomous assistant scope for your safety. I can still analyze affordability, track expenses, or simulate goals."
+        return ExecutionPlan(
+            intent="unsupported_capability",
+            dialogue_mode=DialogueDecisionType.UNSUPPORTED,
+            direct_response=msg,
+            spoken_response="I can't perform external transfers or live trades, though I can analyze affordability or simulations.",
+            steps=[],
+        )
+
+    # ── 6. Proactive alert rule creation ──
     if any(k in q for k in ("tell me if", "alert me", "notify me", "warn me", "create alert")):
         thresh = _extract_number_or_word(text)
         if "runway" in q:
             if thresh is None:
                 return ExecutionPlan(
                     intent="create_alert",
+                    dialogue_mode=DialogueDecisionType.CLARIFICATION,
                     clarification_needed=True,
                     clarification_question="Below how many months of cash runway should I alert you?",
                 )
@@ -261,10 +479,10 @@ def build_deterministic_plan(
                 ],
             )
 
-    # 6. Financial Twin Simulation ("Can I withdraw ₹40k for 6 months if sales fall 15%?")
+    # ── 7. Financial Twin Simulation ──
     _is_explicit_nav = bool(re.search(r"\b(?:open|go\s+to|navigate(?:\s+to)?|take\s+me\s+to|switch\s+to)\b", q))
     if not _is_explicit_nav and (
-        any(k in q for k in ("withdraw", "owner draw", "twin", "hire", "sales fall", "revenue drop"))
+        any(k in q for k in ("withdraw", "owner draw", "twin", "hire", "sales fall", "revenue drop", "revenue falls"))
         or re.search(r"\bdraw\b", q)
     ):
         org_hint = context.active_org_id or turn_state.get("last_org_id") or "pending"
@@ -288,7 +506,7 @@ def build_deterministic_plan(
             ],
         )
 
-    # 7. Business invoices / ML / CFO / Reports
+    # ── 8. Business invoices / ML / CFO / Reports ──
     if any(k in q for k in ("high-risk invoice", "high risk invoice", "overdue invoice", "invoice delay", "invoices risk")):
         return ExecutionPlan(
             intent="business_invoice_delays",
@@ -326,7 +544,7 @@ def build_deterministic_plan(
             ],
         )
 
-    if any(k in q for k in ("download", "export")) and any(k in q for k in ("report", "p&l", "profit", "balance sheet", "trial balance", "cashflow", "cash flow")):
+    if any(k in q for k in ("download", "export")) and any(k in q for k in ("report", "p&l", "profit", "balance sheet", "trial balance", "cashflow", "cash flow", "monthly business review")):
         rtype = "profit-loss"
         if "balance sheet" in q:
             rtype = "balance-sheet"
@@ -360,7 +578,7 @@ def build_deterministic_plan(
             ],
         )
 
-    # 8. Contextual spike question ("What is this spike?")
+    # ── 9. Contextual spike question ──
     if "spike" in q:
         cat_hint = context.selected_values.get("category") or context.filters.get("category")
         return ExecutionPlan(
@@ -375,36 +593,46 @@ def build_deterministic_plan(
             ],
         )
 
-    # 9. Monthly spending comparison ("Compare it with last month", "Compare monthly spending")
+    # ── 10. Monthly spending comparison ──
     if "compare" in q and (
         "spend" in q or "expense" in q or "month" in q or turn_state.get("last_domain") == "expenses"
     ):
         cat = _detect_category(q) or turn_state.get("last_category")
-        return ExecutionPlan(
-            intent="compare_monthly_spending",
-            steps=[
+        steps_cmp: list[PlannedStep] = []
+        if "open" in q and "expense" in q:
+            steps_cmp.append(
                 PlannedStep(
                     step_id="s1",
-                    tool="expense.compare_monthly",
-                    arguments={"period_a": "this_month", "period_b": "last_month", "category": cat},
-                    rationale="Compare spending across last month vs this month and render chart.",
+                    tool="ui.navigate",
+                    arguments={"page_key": "expenses", "query_params": {}},
+                    rationale="Navigate to expenses page as requested.",
                 )
-            ],
+            )
+        steps_cmp.append(
+            PlannedStep(
+                step_id=f"s{len(steps_cmp) + 1}",
+                tool="expense.compare_monthly",
+                arguments={"period_a": "this_month", "period_b": "last_month", "category": cat},
+                rationale="Compare spending across last month vs this month and render chart.",
+            )
         )
+        return ExecutionPlan(intent="compare_monthly_spending", steps=steps_cmp)
 
-    # 10. Budget creation ("Create a food budget of ₹5,000")
+    # ── 11. Budget creation ──
     if "budget" in q and any(v in q for v in ("create", "set", "add", "update", "make")):
         amt, _ = _extract_amount(text)
         cat = _detect_category(q)
         if amt is None or amt <= 0:
             return ExecutionPlan(
                 intent="create_budget",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
                 clarification_needed=True,
                 clarification_question="What monthly ₹ limit should I propose for that budget?",
             )
         if not cat:
             return ExecutionPlan(
                 intent="create_budget",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
                 clarification_needed=True,
                 clarification_question=f"Which expense category (e.g. FOOD, TRAVEL, SHOPPING) should this ₹{amt:,.0f} budget apply to?",
             )
@@ -420,12 +648,13 @@ def build_deterministic_plan(
             ],
         )
 
-    # 11. Savings pot / Goal creation
+    # ── 12. Savings pot / Goal creation ──
     if any(k in q for k in ("savings pot", "create pot", "new pot")) and any(v in q for v in ("create", "add", "make")):
         amt, _ = _extract_amount(text)
         if amt is None or amt <= 0:
             return ExecutionPlan(
                 intent="create_pot",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
                 clarification_needed=True,
                 clarification_question="What target ₹ amount should the savings pot have?",
             )
@@ -446,6 +675,7 @@ def build_deterministic_plan(
         if amt is None or amt <= 0:
             return ExecutionPlan(
                 intent="create_goal",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
                 clarification_needed=True,
                 clarification_question="What target ₹ amount should I set for this financial goal?",
             )
@@ -461,13 +691,14 @@ def build_deterministic_plan(
             ],
         )
 
-    # 12. Expense creation ("Add ₹450 for dinner at Swiggy yesterday using UPI")
+    # ── 13. Expense creation ──
     if any(v in q for v in ("add ", "log ", "record ", "spent ", "paid ")) and not any(k in q for k in ("open ", "show ", "navigate", "go to", "filter")):
         parsed = parse_financial_text(text, feedback_rows=feedback_rows)
         if parsed.get("intent") == "LOG_EXPENSE":
             if parsed.get("amount") is None or parsed["amount"] <= 0:
                 return ExecutionPlan(
                     intent="record_expense",
+                    dialogue_mode=DialogueDecisionType.CLARIFICATION,
                     clarification_needed=True,
                     clarification_question="How much was the ₹ expense you want to record?",
                 )
@@ -490,12 +721,16 @@ def build_deterministic_plan(
                 ],
             )
 
-    # 13. Spending query ("How much did I spend?")
-    if any(k in q for k in ("how much did i spend", "total spend", "my spending", "my expenses summary")):
+    # ── 14. Follow-up expense queries & Multi-turn resolution ──
+    if (
+        any(k in q for k in ("how much did i spend", "total spend", "my spending", "my expenses summary", "what about this month", "what about last month"))
+        or (q_clean in ("show me just food", "only food", "just food") and turn_state.get("last_domain") == "expenses")
+    ):
         preset = _detect_date_preset(q) or "this_month"
-        cat = _detect_category(q)
+        cat = _detect_category(q) or (turn_state.get("last_category") if "what about" in q else None)
         return ExecutionPlan(
             intent="query_expenses",
+            dialogue_mode=DialogueDecisionType.FOLLOW_UP if "what about" in q or "just" in q else DialogueDecisionType.TASK_REQUEST,
             steps=[
                 PlannedStep(
                     step_id="s1",
@@ -506,7 +741,7 @@ def build_deterministic_plan(
             ],
         )
 
-    # 14. Multi-step Navigation + Date/Category Filter ("Open expenses and show only food from last month")
+    # ── 15. Multi-step Navigation + Date/Category Filter + Highlight ──
     target_page = None
     for kws, pkey in _PAGE_KEYWORDS:
         if any(kw in q for kw in kws):
@@ -514,9 +749,9 @@ def build_deterministic_plan(
             break
 
     has_nav_or_filter_verb = any(
-        k in q for k in ("open ", "go to ", "navigate", "take me to", "switch to", "show only", "filter")
+        k in q for k in ("open ", "go to ", "navigate", "take me to", "switch to", "show only", "filter", "show my net worth", "show food")
     )
-    if (target_page and has_nav_or_filter_verb) or any(k in q for k in ("open ", "go to ", "navigate ", "show only", "filter")):
+    if (target_page and (has_nav_or_filter_verb or "show " in q)) or any(k in q for k in ("open ", "go to ", "navigate ", "show only", "filter")):
         cat = _detect_category(q)
         preset = _detect_date_preset(q)
         steps: list[PlannedStep] = []
@@ -577,10 +812,29 @@ def build_deterministic_plan(
                 )
             )
 
-        if steps:
-            return ExecutionPlan(intent="navigate_and_control", steps=steps[:6])
+        if "highlight" in q:
+            target_id = "biggest_transaction" if ("biggest" in q or "largest" in q) else "primary_metric"
+            steps.append(
+                PlannedStep(
+                    step_id=f"s{len(steps) + 1}",
+                    tool="ui.highlight",
+                    arguments={"target_id": target_id, "page_key": target_page or context.page_key},
+                    depends_on=[steps[-1].step_id] if steps else [],
+                    rationale="Highlight requested element on page.",
+                )
+            )
 
-    # 15. Subscriptions, Goals, Budgets, FIRE reads
+        if steps:
+            return ExecutionPlan(intent="navigate_and_control", steps=steps[:10])
+
+    if "highlight" in q:
+        target_id = "biggest_transaction" if ("biggest" in q or "largest" in q) else "primary_metric"
+        return ExecutionPlan(
+            intent="highlight_element",
+            steps=[PlannedStep(step_id="s1", tool="ui.highlight", arguments={"target_id": target_id, "page_key": context.page_key}, rationale="Highlight requested element.")],
+        )
+
+    # ── 16. Subscriptions, Goals, Budgets, FIRE reads ──
     if "subscription" in q or "recurring" in q:
         return ExecutionPlan(
             intent="list_subscriptions",
@@ -622,36 +876,69 @@ async def build_execution_plan(
     thread_context: dict[str, Any],
     eligible_tool_names: list[str],
     feedback_rows: list[dict] | None = None,
+    user: Optional[dict[str, Any]] = None,
+    user_prefs: Optional[dict[str, Any]] = None,
 ) -> ExecutionPlan:
     """
-    Build a validated ExecutionPlan.
-    Uses fast deterministic routing for well-defined OS commands; uses optional LLM planner
-    only when configured and deterministic patterns do not match cleanly, validating any
-    LLM-suggested tool names/schemas strictly.
+    Build a validated Dialogue + ExecutionPlan.
+    Uses fast deterministic classification for dialogue, greetings, and well-defined OS commands;
+    uses optional LLM structured planner when configured; falls back gracefully when offline.
     """
     det = build_deterministic_plan(
         raw_text=raw_text,
         context=context,
         thread_context=thread_context,
         feedback_rows=feedback_rows,
+        user=user,
+        user_prefs=user_prefs,
     )
     if det is not None:
         return det
 
-    # Optional LLM structured plan when API key is configured
+    # Optional LLM structured conversational & planning router when API key configured
     if settings.LLM_API_KEY or settings.OPENROUTER_API_KEY:
         prompt = (
-            "You are JARVIS Planner. Return STRICT JSON matching:\n"
-            '{"intent":"string","clarification_needed":false,"clarification_question":null,"steps":[{"step_id":"s1","tool":"tool.name","arguments":{},"depends_on":[]}]}\n'
-            f"Allowed tools ONLY: {eligible_tool_names}\n"
+            "You are JARVIS Dialogue & Tool Planner for Financial OS. Return STRICT JSON ONLY:\n"
+            '{"intent":"string","dialogue_mode":"GREETING|SMALL_TALK|GENERAL_QUESTION|FINANCIAL_ADVICE|CLARIFICATION|TASK_REQUEST|UNSUPPORTED",'
+            '"direct_response":null,"clarification_needed":false,"clarification_question":null,'
+            '"steps":[{"step_id":"s1","tool":"tool.name","arguments":{},"depends_on":[]}]}\n'
+            f"Allowed tools ONLY (never invent tools or URLs): {eligible_tool_names}\n"
+            "Rules: For greetings/general chat return steps=[] and a warm direct_response without claiming human emotions. "
+            "Never invoke mutation tools without confirmation.\n"
             f"Context page={context.page_key}, active_org_id={context.active_org_id}, filters={context.filters}\n"
-            f"User command: {raw_text}"
+            f"User message: {raw_text}"
         )
         try:
             raw_json = await generate_text(prompt, system_prompt="Output valid JSON only.")
             parsed = json.loads(strip_json_fences(raw_json))
+            d_mode_raw = str(parsed.get("dialogue_mode") or "TASK_REQUEST").upper()
+            try:
+                d_mode = DialogueDecisionType(d_mode_raw)
+            except ValueError:
+                d_mode = DialogueDecisionType.TASK_REQUEST
+
+            if parsed.get("clarification_needed") and parsed.get("clarification_question"):
+                return ExecutionPlan(
+                    intent=str(parsed.get("intent") or "llm_clarification"),
+                    dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                    clarification_needed=True,
+                    clarification_question=str(parsed["clarification_question"])[:400],
+                    planner_source="llm_structured",
+                )
+
+            if parsed.get("direct_response") and not parsed.get("steps"):
+                dr = str(parsed["direct_response"])[:1600]
+                return ExecutionPlan(
+                    intent=str(parsed.get("intent") or "llm_dialogue"),
+                    dialogue_mode=d_mode,
+                    direct_response=dr,
+                    spoken_response=dr[:280],
+                    steps=[],
+                    planner_source="llm_structured",
+                )
+
             steps: list[PlannedStep] = []
-            for st in (parsed.get("steps") or [])[:4]:
+            for st in (parsed.get("steps") or [])[:8]:
                 tname = st.get("tool", "")
                 reg = get_tool(tname)
                 if reg is None or tname not in eligible_tool_names:
@@ -669,26 +956,45 @@ async def build_execution_plan(
             if steps:
                 return ExecutionPlan(
                     intent=str(parsed.get("intent") or "llm_planned"),
+                    dialogue_mode=d_mode,
                     steps=steps,
                     planner_source="llm_structured",
                 )
         except Exception:
             pass
 
-    # Bounded fallback to specialist LangGraph coordinator
+    # If the user asked an open-ended general/financial question without LLM configured, delegate safely only for financial terms
+    cleaned_q = strip_wake_prefix(raw_text).lower()
+    if any(w in cleaned_q for w in ("tax", "investment", "portfolio", "debt", "credit", "runway", "cash", "profit", "invoice", "budget", "expense", "retire", "loan", "emi", "sip", "saving")):
+        return ExecutionPlan(
+            intent="specialist_review",
+            dialogue_mode=DialogueDecisionType.FINANCIAL_ADVICE,
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="agent.delegate_specialist",
+                    arguments={
+                        "query": strip_wake_prefix(raw_text),
+                        "focus_mode": "AUTO",
+                        "org_id": context.active_org_id,
+                    },
+                    rationale="Delegate domain question to LangGraph specialist coordinator.",
+                )
+            ],
+            planner_source="specialist_fallback",
+        )
+
+    # Honest conversational no-LLM fallback for non-financial general chat
+    fallback_msg = (
+        "I'm running in local deterministic mode without an active cloud/local LLM key configured, "
+        "so open-ended general chat is limited. Ask me anything about your expenses, budgets, goals, "
+        "simulations, business invoices/CFO metrics, or say 'What can you do?' to explore available tools."
+    )
     return ExecutionPlan(
-        intent="specialist_review",
-        steps=[
-            PlannedStep(
-                step_id="s1",
-                tool="agent.delegate_specialist",
-                arguments={
-                    "query": strip_wake_prefix(raw_text),
-                    "focus_mode": "AUTO",
-                    "org_id": context.active_org_id,
-                },
-                rationale="Delegate general financial advisory query to LangGraph specialist coordinator.",
-            )
-        ],
-        planner_source="specialist_fallback",
+        intent="general_question_offline",
+        dialogue_mode=DialogueDecisionType.GENERAL_QUESTION,
+        direct_response=fallback_msg,
+        spoken_response="Running in local mode without an LLM key. Ask about your finances or say 'What can you do?'.",
+        steps=[],
+        planner_source="deterministic_offline_boundary",
     )

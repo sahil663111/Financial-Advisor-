@@ -10,6 +10,13 @@ jobs:
   backend:
     name: Backend Dependencies, Pytest & NLP Benchmark
     runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: development
+      MONGODB_URI: mongodb://127.0.0.1:27017
+      MONGODB_DB_NAME: financial_advisor_ci
+      JWT_SECRET: ci-test-jwt-secret-key-min-32-chars-long
+      LLM_API_KEY: ""
+      OPENROUTER_API_KEY: ""
     defaults:
       run:
         working-directory: Financial-Advisor-main/backend
@@ -31,15 +38,13 @@ jobs:
           pip check
 
       - name: Run full pytest suite
-        env:
-          ENVIRONMENT: development
-          JWT_SECRET: ci-test-jwt-secret-key-min-32-chars-long
         run: pytest tests/ -v
 
-      - name: Run 660-case NLP & 330-case JARVIS benchmarks
+      - name: Run 660-case NLP, 330-case V1 & 300-case V2 JARVIS benchmarks
         run: |
           python scripts/eval_nlp_500.py
           python scripts/eval_jarvis.py
+          python scripts/eval_jarvis_v2.py
 
   frontend:
     name: Frontend Tests, Lint, TypeScript & Next Build
@@ -63,10 +68,51 @@ jobs:
         run: node --test tests/utils.test.mjs tests/jarvis.test.mjs
 
       - name: Run ESLint on core lab, security, simulations & JARVIS files
-        run: npx eslint src/app/layout.tsx src/contexts/JarvisContext.tsx src/components/jarvis/JarvisOrb.tsx src/components/jarvis/ClapCalibration.tsx src/components/jarvis/JarvisOverlay.tsx src/lib/jarvis/actions.ts src/lib/jarvis/api.ts src/lib/jarvis/audio/clapDetector.ts src/lib/jarvis/audio/providers.ts src/app/individual/ai-lab/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx
+        run: npx eslint src/app/layout.tsx src/contexts/JarvisContext.tsx src/components/jarvis/JarvisOrb.tsx src/components/jarvis/ClapCalibration.tsx src/components/jarvis/JarvisOverlay.tsx src/lib/jarvis/actions.ts src/lib/jarvis/api.ts src/lib/jarvis/audio/clapDetector.ts src/lib/jarvis/audio/providers.ts src/app/individual/ai-lab/page.tsx src/app/individual/expenses/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx
 
       - name: TypeScript typecheck
         run: npx tsc --noEmit
 
       - name: Next.js production build
         run: npm run build
+
+  browser_e2e:
+    name: Headless Chrome Fake-Audio & JARVIS E2E
+    runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: development
+      MONGODB_URI: mongodb://127.0.0.1:27999
+      MONGODB_DB_NAME: financial_advisor_e2e
+      JWT_SECRET: ci-browser-e2e-jwt-secret-key-min-32-chars
+      LLM_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      ALLOWED_ORIGINS: http://localhost:3000,http://127.0.0.1:3011,http://localhost:3011
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install backend & frontend deps
+        run: |
+          pip install -r Financial-Advisor-main/backend/requirements-dev.txt
+          cd Financial-Advisor-main/frontend && npm ci && npm run build
+      - name: Run headless Chrome fake-audio & JARVIS E2E
+        run: |
+          python Financial-Advisor-main/frontend/tests/e2e_jarvis_browser.py --make-wav /tmp/clap_ci.wav
+          (cd Financial-Advisor-main/backend && uvicorn app.main:app --host 127.0.0.1 --port 8000 >/tmp/be.log 2>&1) &
+          BE_PID=$!
+          (cd Financial-Advisor-main/frontend && npx next start -p 3011 >/tmp/fe.log 2>&1) &
+          FE_PID=$!
+          google-chrome --headless=new --no-sandbox --disable-gpu --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=/tmp/clap_ci.wav --remote-debugging-port=9233 about:blank >/tmp/chrome.log 2>&1 &
+          CH_PID=$!
+          trap "kill $CH_PID $FE_PID $BE_PID || true" EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null && curl -fsS http://127.0.0.1:3011/login >/dev/null && curl -fsS http://127.0.0.1:9233/json/list | grep -q page; then
+              break
+            fi
+            sleep 1
+          done
+          python Financial-Advisor-main/frontend/tests/e2e_jarvis_browser.py http://127.0.0.1:3011 9233

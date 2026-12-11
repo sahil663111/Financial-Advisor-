@@ -23,7 +23,11 @@ except Exception:
     END = START = StateGraph = None
 
 from app.config import settings
-from app.jarvis.approvals import create_or_update_approval_proposal, mutation_fingerprint
+from app.jarvis.approvals import (
+    create_or_update_approval_proposal,
+    finalize_approval_execution,
+    mutation_fingerprint,
+)
 from app.jarvis.events import emit_run_event
 from app.jarvis.permissions import authorize_tool_call, inspect_prompt_safety
 from app.jarvis.persistence import (
@@ -31,6 +35,7 @@ from app.jarvis.persistence import (
     check_and_record_idempotency,
     get_or_create_thread,
     get_recent_thread_context,
+    get_user_preferences,
     record_redacted_audit,
     store_idempotency_receipt,
     update_thread_turn_state,
@@ -38,6 +43,7 @@ from app.jarvis.persistence import (
 from app.jarvis.planner import build_execution_plan, strip_wake_prefix
 from app.jarvis.schemas import (
     CommandRequest,
+    DialogueDecisionType,
     ExecutionPlan,
     ExecutionPolicy,
     RiskClass,
@@ -49,6 +55,7 @@ from app.utils.llm import generate_text
 class JarvisGraphState(TypedDict):
     run_id: str
     user: dict[str, Any]
+    user_prefs: dict[str, Any]
     db: Any
     raw_text: str
     cleaned_text: str
@@ -64,6 +71,7 @@ class JarvisGraphState(TypedDict):
     ui_actions: list[dict[str, Any]]
     pending_approvals: list[dict[str, Any]]
     charts: list[dict[str, Any]]
+    evidence: list[dict[str, Any]]
     status: str  # COMPLETED | AWAITING_APPROVAL | CLARIFICATION_REQUIRED | BLOCKED | CANCELLED | FAILED
     final_response: str
     spoken_summary: str
@@ -129,6 +137,8 @@ async def _node_plan(state: JarvisGraphState) -> dict[str, Any]:
         thread_context=state["thread_context"],
         eligible_tool_names=eligible,
         feedback_rows=feedback_rows,
+        user=user,
+        user_prefs=state.get("user_prefs"),
     )
 
     await emit_run_event(
@@ -148,11 +158,19 @@ async def _node_plan(state: JarvisGraphState) -> dict[str, Any]:
             "spoken_summary": q_text,
         }
 
+    if plan.direct_response is not None and not plan.steps:
+        return {
+            "plan": plan,
+            "status": "COMPLETED",
+            "final_response": plan.direct_response,
+            "spoken_summary": plan.spoken_response or plan.direct_response[:280],
+        }
+
     return {"plan": plan}
 
 
 async def _node_execute_steps(state: JarvisGraphState) -> dict[str, Any]:
-    if not state.get("safety_ok") or state.get("status") in ("BLOCKED", "CLARIFICATION_REQUIRED"):
+    if not state.get("safety_ok") or state.get("status") in ("BLOCKED", "CLARIFICATION_REQUIRED", "COMPLETED"):
         return {}
 
     plan: Optional[ExecutionPlan] = state.get("plan")
@@ -170,9 +188,10 @@ async def _node_execute_steps(state: JarvisGraphState) -> dict[str, Any]:
     ui_actions: list[dict[str, Any]] = []
     pending_approvals: list[dict[str, Any]] = []
     charts: list[dict[str, Any]] = []
+    evidence: list[dict[str, Any]] = []
     turn_updates: dict[str, Any] = {}
 
-    for step in plan.steps[:6]:
+    for step in plan.steps[:12]:
         # Check whether user cancelled mid-run
         run_doc = await db.jarvis_runs.find_one({"run_id": state["run_id"]}, {"status": 1})
         if run_doc and run_doc.get("status") == "CANCELLED":
@@ -322,12 +341,19 @@ async def _node_execute_steps(state: JarvisGraphState) -> dict[str, Any]:
                 )
             if out.get("chart"):
                 charts.append(out["chart"])
+            if out.get("evidence"):
+                evidence.append(out["evidence"])
 
             # Update multi-turn memory hints
             if step.tool.startswith("expense."):
                 turn_updates["last_domain"] = "expenses"
                 if validated_args.get("category"):
                     turn_updates["last_category"] = validated_args["category"]
+            if plan.intent == "advise_budget_reduction" and step.tool == "expense.summary":
+                cat_used = (validated_args.get("category") or "FOOD").upper()
+                spent_val = float(out.get("total_spent_inr") or 0.0)
+                suggested_limit = round(spent_val * 0.8, 0) if spent_val > 0 else 4000.0
+                turn_updates["suggested_budget"] = {"category": cat_used, "monthly_limit": suggested_limit, "baseline_spent": spent_val}
             if resolved_org:
                 turn_updates["last_org_id"] = resolved_org
 
@@ -358,6 +384,7 @@ async def _node_execute_steps(state: JarvisGraphState) -> dict[str, Any]:
         "ui_actions": ui_actions,
         "pending_approvals": pending_approvals,
         "charts": charts,
+        "evidence": evidence,
         "status": status,
     }
 
@@ -366,22 +393,69 @@ async def _node_synthesize(state: JarvisGraphState) -> dict[str, Any]:
     if state.get("status") in ("BLOCKED", "CLARIFICATION_REQUIRED", "CANCELLED"):
         return {}
 
+    plan: Optional[ExecutionPlan] = state.get("plan")
+    if plan and plan.direct_response is not None and not (state.get("step_results") or []):
+        return {
+            "final_response": plan.direct_response,
+            "spoken_summary": plan.spoken_response or plan.direct_response[:280],
+        }
+
     steps = state.get("step_results") or []
     pending = state.get("pending_approvals") or []
 
     if pending:
         p = pending[0]
-        msg = f"Prepared proposal (v{p['version']}): {p['summary']}. Please confirm on screen to commit."
-        return {"final_response": msg, "spoken_summary": f"Ready to proceed: {p['summary']}. Please approve on screen."}
+        msg = f"I've prepared a proposal (v{p['version']}): {p['summary']}. Please confirm or edit it on screen before saving."
+        return {"final_response": msg, "spoken_summary": f"Ready for review: {p['summary']}. Please confirm on screen."}
+
+    # Grounded human-like advisory synthesis without inventing numbers
+    if plan and plan.dialogue_mode == DialogueDecisionType.FINANCIAL_ADVICE and steps:
+        first_res = (steps[0].get("result") or {})
+        if plan.intent == "advise_budget_reduction":
+            spent = float(first_res.get("total_spent_inr") or 0.0)
+            cat = (steps[0].get("result") or {}).get("period_label", "this month")
+            if spent > 0:
+                target = round(spent * 0.8, 0)
+                msg = (
+                    f"Based on your recorded expenses ({cat}), your baseline is ₹{spent:,.0f}. "
+                    f"A 20% reduction targets ₹{target:,.0f}/month (saving about ₹{spent - target:,.0f}). "
+                    "Would you like me to prepare that suggested budget for your confirmation?"
+                )
+            else:
+                msg = (
+                    "I didn't find enough recorded expenses in that category for this period to calculate an exact 20% baseline yet (proposed benchmark: ₹4,000/month). "
+                    "Would you like me to set a starter budget of ₹4,000, or compare a different period first?"
+                )
+            return {"final_response": msg, "spoken_summary": msg[:280]}
+        if plan.intent == "advise_spending":
+            spent = float(first_res.get("total_spent_inr") or 0.0)
+            cnt = int(first_res.get("transaction_count") or 0)
+            msg = (
+                f"I understand why you want to check on this. So far in {first_res.get('period_label', 'this period')}, "
+                f"your recorded expenses total ₹{spent:,.0f} across {cnt} entries. "
+                "Would you like me to compare this month with last month, or look closely at one category like Food?"
+            )
+            return {"final_response": msg, "spoken_summary": msg[:280]}
+        if plan.intent == "advise_subscriptions":
+            cnt = int(first_res.get("count") or len(first_res.get("subscriptions") or []))
+            m_tot = float(first_res.get("monthly_total_inr") or 0.0)
+            msg = (
+                f"You have {cnt} recorded subscription(s) totaling roughly ₹{m_tot:,.0f}/month. "
+                "Review the recurring items on your Subscriptions page, or tell me if you want to focus on a specific bill."
+            )
+            return {"final_response": msg, "spoken_summary": msg[:280]}
 
     summaries = []
     for s in steps:
-        if s.get("status") in ("SUCCEEDED", "DISPATCHED_TO_DEVICE", "UNAVAILABLE", "DEDUPLICATED"):
+        if s.get("status") in ("SUCCEEDED", "DISPATCHED_TO_DEVICE", "QUEUED", "UNAVAILABLE", "DEDUPLICATED"):
             summaries.append((s.get("result") or {}).get("summary") or f"{s['tool']}: {s['status']}")
         elif s.get("error"):
             summaries.append(f"{s['tool']} error: {s['error']}")
 
     deterministic_text = " ".join(x for x in summaries if x).strip() or "Action completed."
+
+    if plan and plan.direct_response and plan.intent == "control_standby":
+        deterministic_text = plan.direct_response
 
     final_text = deterministic_text
     if (settings.LLM_API_KEY or settings.OPENROUTER_API_KEY) and len(steps) >= 1 and any(s.get("tool") == "agent.delegate_specialist" for s in steps):
@@ -438,6 +512,7 @@ async def run_jarvis_command(req: CommandRequest, user: dict[str, Any], db) -> d
     thread = await get_or_create_thread(user_id, req.thread_id, db, title_hint=req.text[:80])
     thread_id = thread["id"]
     thread_ctx = await get_recent_thread_context(user_id, thread_id, db)
+    user_prefs = await get_user_preferences(user_id, db)
 
     run_id = f"run_{uuid.uuid4().hex[:14]}"
     now = datetime.utcnow()
@@ -465,6 +540,7 @@ async def run_jarvis_command(req: CommandRequest, user: dict[str, Any], db) -> d
     initial_state: JarvisGraphState = {
         "run_id": run_id,
         "user": user,
+        "user_prefs": user_prefs,
         "db": db,
         "raw_text": req.text,
         "cleaned_text": req.text,
@@ -480,6 +556,7 @@ async def run_jarvis_command(req: CommandRequest, user: dict[str, Any], db) -> d
         "ui_actions": [],
         "pending_approvals": [],
         "charts": [],
+        "evidence": [],
         "status": "RUNNING",
         "final_response": "",
         "spoken_summary": "",
@@ -508,13 +585,20 @@ async def run_jarvis_command(req: CommandRequest, user: dict[str, Any], db) -> d
         "run_id": run_id,
         "user_id": user_id,
         "thread_id": thread_id,
+        "mode": plan_obj.dialogue_mode.value if plan_obj else "TASK_REQUEST",
         "status": final_status,
         "intent": plan_obj.intent if plan_obj else (out.get("safety_error") or "unknown"),
+        "assistant_message": final_resp,
         "plan": plan_obj.model_dump() if plan_obj else None,
         "step_results": out.get("step_results") or [],
         "ui_actions": out.get("ui_actions") or [],
         "pending_approvals": out.get("pending_approvals") or [],
         "charts": out.get("charts") or [],
+        "evidence": out.get("evidence") or [],
+        "next_turn": {
+            "listen_after_speech": bool(plan_obj.expecting_follow_up) if plan_obj else (final_status not in ("BLOCKED", "CANCELLED")),
+            "expecting": "approval_or_follow_up" if final_status == "AWAITING_APPROVAL" else "follow_up",
+        },
         "final_response": final_resp,
         "spoken_summary": spoken_resp,
         "duration_ms": duration_ms,
@@ -560,14 +644,37 @@ async def execute_approved_proposal(
     if not reg:
         raise ValueError(f"Tool '{tool_name}' no longer registered.")
 
-    # Re-validate schema & authorization immediately prior to commit
-    args_model = reg.schema_cls(**effective_args)
-    allowed, resolved_org, _, err_msg = await authorize_tool_call(reg.spec, user, org_id, db)
-    if not allowed:
-        raise PermissionError(err_msg or "Permission revoked before execution.")
+    try:
+        # Re-validate schema & authorization immediately prior to commit
+        args_model = reg.schema_cls(**effective_args)
+        allowed, resolved_org, _, err_msg = await authorize_tool_call(reg.spec, user, org_id, db)
+        if not allowed:
+            raise PermissionError(err_msg or "Permission revoked before execution.")
 
-    fp = mutation_fingerprint(user["_id"], tool_name, args_model.model_dump(), resolved_org)
-    result = await reg.handler(args_model, user, resolved_org, db)
+        fp = mutation_fingerprint(user["_id"], tool_name, args_model.model_dump(), resolved_org)
+        result = await reg.handler(args_model, user, resolved_org, db)
+    except Exception as exc:
+        await finalize_approval_execution(
+            approval_id=claimed_proposal["id"],
+            user_id=user["_id"],
+            succeeded=False,
+            error_message=str(exc),
+            db=db,
+        )
+        await record_redacted_audit(
+            user_id=user["_id"], org_id=org_id, run_id=run_id,
+            tool_name=tool_name, outcome="EXECUTION_FAILED", detail=str(exc)[:300], db=db,
+        )
+        raise
+
+    await finalize_approval_execution(
+        approval_id=claimed_proposal["id"],
+        user_id=user["_id"],
+        succeeded=True,
+        error_message=None,
+        db=db,
+    )
+    claimed_proposal["status"] = "APPROVED"
 
     await store_idempotency_receipt(
         user_id=user["_id"],

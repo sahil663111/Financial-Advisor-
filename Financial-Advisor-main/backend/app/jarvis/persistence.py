@@ -4,8 +4,11 @@ Tracks threads, bounded turn history, preferences, runs, action receipts,
 and duplicate-mutation protection.
 """
 from datetime import datetime, timedelta
-from typing import Any, Optional
+import re
+from typing import Any, Optional, Union
 from bson import ObjectId
+
+_SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{10,})")
 
 from app.jarvis.schemas import PreferencesRequest
 from app.utils.exceptions import bad_request, not_found
@@ -97,12 +100,13 @@ async def get_user_preferences(user_id: str, db) -> dict[str, Any]:
     return merged
 
 
-async def upsert_user_preferences(user_id: str, req: PreferencesRequest, db) -> dict[str, Any]:
+async def upsert_user_preferences(user_id: str, req: Union[PreferencesRequest, dict[str, Any]], db) -> dict[str, Any]:
     now = datetime.utcnow()
-    payload = req.model_dump()
-    # Explicit consent guard: clap or background wake word cannot remain enabled without consent
-    if (payload.get("clap_wake_enabled") or payload.get("wake_word_enabled")) and not payload.get("consent_mic_background"):
-        payload["consent_mic_background"] = True
+    payload = req.model_dump() if isinstance(req, PreferencesRequest) else PreferencesRequest(**{k: v for k, v in req.items() if k in PreferencesRequest.model_fields}).model_dump()
+    # Explicit consent guard: audio standby capture requires explicit consent
+    if not payload.get("consent_mic_background"):
+        payload["clap_wake_enabled"] = False
+        payload["wake_word_enabled"] = False
     payload["updated_at"] = now
     await db.jarvis_preferences.update_one(
         {"user_id": user_id},
@@ -174,13 +178,14 @@ async def record_redacted_audit(
     detail: str,
     db,
 ) -> None:
-    """Persist redacted audit receipt (no tokens, audio blobs, or raw secrets)."""
+    """Persist redacted audit receipt (strips tokens, JWTs, API keys, audio blobs)."""
+    redacted = _SECRET_RE.sub("[REDACTED]", detail or "")[:500]
     await db.jarvis_action_receipts.insert_one({
         "user_id": user_id,
         "org_id": org_id,
         "run_id": run_id,
         "tool_name": tool_name,
         "outcome": outcome,
-        "detail": detail[:500],
+        "detail": redacted,
         "created_at": datetime.utcnow(),
     })

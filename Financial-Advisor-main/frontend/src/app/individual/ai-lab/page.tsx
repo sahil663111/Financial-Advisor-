@@ -116,10 +116,10 @@ interface McpOutput {
 }
 
 const LAB_TABS: Array<{ id: LabTab; label: string; icon: typeof Boxes }> = [
-  { id: '3d',        label: '3D Wealth Universe (Three.js)',   icon: Boxes },
-  { id: 'langgraph', label: 'LangGraph Multi-Agent',           icon: GitBranch },
-  { id: 'nlp',       label: 'Smart NLP Logger (spaCy)',        icon: Sparkles },
-  { id: 'mcp',       label: 'MCP Server Explorer',             icon: Terminal },
+  { id: '3d', label: '3D Wealth Universe (Three.js)', icon: Boxes },
+  { id: 'langgraph', label: 'LangGraph Multi-Agent', icon: GitBranch },
+  { id: 'nlp', label: 'Smart NLP Logger (spaCy)', icon: Sparkles },
+  { id: 'mcp', label: 'MCP Server Explorer', icon: Terminal },
 ];
 
 export default function AILabPage() {
@@ -240,7 +240,7 @@ export default function AILabPage() {
       let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(toolArgsText || '{}') as Record<string, unknown>;
-      } catch {}
+      } catch { }
       const res = (await labApi.mcpCall(selectedTool, args)) as McpOutput;
       setMcpOutput(res);
     } finally {

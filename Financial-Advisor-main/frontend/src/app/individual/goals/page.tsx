@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { goals as api } from '@/lib/api';
+import { useJarvis } from '@/contexts/JarvisContext';
 import { formatINR, formatDate, GOAL_ICONS } from '@/lib/utils';
 import { Plus, Trash2, CheckCircle, AlertCircle } from 'lucide-react';
 
@@ -8,6 +9,7 @@ const GOAL_TYPES = ['HOUSE', 'CAR', 'EDUCATION', 'MARRIAGE', 'TRAVEL', 'EMERGENC
 const EMPTY = { name: '', goal_type: 'HOUSE', target_amount: '', current_amount: '0', target_date: '', inflation_rate: '6', expected_return: '12', monthly_contribution: '0' };
 
 export default function GoalsPage() {
+  const { registerPageAdapter } = useJarvis();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -16,6 +18,31 @@ export default function GoalsPage() {
 
   const load = async () => { setLoading(true); try { const d: any = await api.list(); setItems(d); } finally { setLoading(false); } };
   useEffect(() => { load(); }, []);
+
+  useEffect(() => {
+    return registerPageAdapter({
+      pageKey: 'goals',
+      supportedActions: ['openModal', 'fillForm', 'refresh', 'getContext'],
+      openModal: (modalId) => {
+        if (modalId === 'add_goal') {
+          setShowForm(true);
+          return true;
+        }
+        return false;
+      },
+      fillForm: (fields) => {
+        setForm((p) => ({
+          ...p,
+          name: fields.name ? String(fields.name) : p.name,
+          target_amount: fields.target_amount ? String(fields.target_amount) : p.target_amount,
+        }));
+        setShowForm(true);
+        return true;
+      },
+      refresh: load,
+      getContext: () => ({ page_key: 'goals', count: items.length }),
+    });
+  }, [registerPageAdapter, items.length]);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault(); setSaving(true);
