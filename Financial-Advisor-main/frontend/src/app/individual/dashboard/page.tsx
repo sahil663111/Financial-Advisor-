@@ -209,9 +209,9 @@ export default function DashboardPage() {
                     { id: '1', name: 'Emergency', icon: '🛡️', current_amount: Math.max(savingsAmount * 3, 50000) },
                     { id: '2', name: 'Travel',    icon: '✈️', current_amount: 35000 },
                     { id: '3', name: 'Wealth',    icon: '🪙', current_amount: data.portfolio_value },
-                  ]).map((pot: any) => (
+                  ]).map((pot: { _id?: string; id?: string; name: string; icon?: string; current_amount: number }, idx: number) => (
                     <div
-                      key={pot.id}
+                      key={pot._id || pot.id || `${pot.name}-${idx}`}
                       className={`p-2.5 rounded-2xl border ${
                         isLight ? 'bg-[#F8F9FB] border-gray-200/80' : 'bg-slate-800/50 border-slate-700/60'
                       }`}
@@ -590,8 +590,8 @@ export default function DashboardPage() {
                   </Link>
                 </div>
                 <div className="space-y-2.5">
-                  {(budgetsData.budgets || []).slice(0, 4).map((b: any) => (
-                    <div key={b.id}>
+                  {(budgetsData.budgets || []).slice(0, 4).map((b: { _id?: string; id?: string; category: string; spent: number; monthly_limit: number; status?: string; utilization_pct: number }) => (
+                    <div key={b._id || b.id || b.category}>
                       <div className="flex justify-between text-xs mb-1">
                         <span>{CATEGORY_EMOJI[b.category] || '🧾'} {b.category}</span>
                         <span className="text-slate-400 tabular-nums" data-sensitive="true">
@@ -622,8 +622,8 @@ export default function DashboardPage() {
                   </Link>
                 </div>
                 <div className="space-y-2">
-                  {(subsData.subscriptions || []).filter((s: any) => s.status === 'ACTIVE').slice(0, 4).map((s: any) => (
-                    <div key={s.id} className={`flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${isLight ? 'bg-[#F8F9FB] border-gray-200/70' : 'bg-slate-800/40 border-slate-800'}`}>
+                  {(subsData.subscriptions || []).filter((s: { status?: string }) => s.status === 'ACTIVE').slice(0, 4).map((s: { _id?: string; id?: string; name: string; days_until_due?: number; billing_cycle?: string; amount: number }, idx: number) => (
+                    <div key={s._id || s.id || `${s.name}-${idx}`} className={`flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${isLight ? 'bg-[#F8F9FB] border-gray-200/70' : 'bg-slate-800/40 border-slate-800'}`}>
                       <div>
                         <p className="font-medium">{s.name}</p>
                         <p className="text-[11px] text-slate-400">Due in {s.days_until_due}d · {s.billing_cycle}</p>
