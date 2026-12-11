@@ -1438,6 +1438,8 @@ def _build_registry() -> dict[str, RegisteredTool]:
             _handle_desktop_open_app,
         ),
     ]
+    from app.jarvis.tools.extended_tools import build_extended_tools
+    entries.extend(build_extended_tools(RegisteredTool, _new_action, EmptyArgs))
     return {e.spec.name: e for e in entries}
 
 

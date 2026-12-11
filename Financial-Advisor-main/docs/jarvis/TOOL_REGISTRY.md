@@ -43,3 +43,22 @@ All JARVIS tools are registered in `backend/app/jarvis/tools/registry.py` with `
 | `alert.list` | `alerts` | `READ` | `AUTO` | `user_id` from JWT | `db.jarvis_alert_rules` |
 | `alert.commit_create` | `alerts` | `ROUTINE_MUTATION` | `APPROVAL_REQUIRED` | JWT + Approval + Org read | `jarvis.alerts.create_alert_rule` |
 | `desktop.open_app` | `desktop_companion` | `ROUTINE_MUTATION` | `AUTO` | Paired device + allowlist | `calculator` / `notepad` / `financial_os_browser` |
+| `income.summary` | `personal_finance` | `READ` | `AUTO` | `user_id` from JWT | `individual.income.router.get_income_summary` |
+| `income.commit_create` | `personal_finance` | `ROUTINE_MUTATION` | `APPROVAL_REQUIRED` | JWT + Approval Gateway | `individual.income.router.create_income` |
+| `net_worth.summary` | `personal_finance` | `READ` | `AUTO` | `user_id` from JWT | `individual.net_worth.router.get_net_worth_overview` |
+| `investment.portfolio_summary` | `personal_finance` | `READ` | `AUTO` | `user_id` from JWT | `individual.investments.router.get_portfolio` |
+| `investment.commit_create` | `personal_finance` | `ROUTINE_MUTATION` | `APPROVAL_REQUIRED` | JWT + Approval Gateway | `individual.investments.router.add_holding` |
+| `tax.estimate` | `tax` | `READ` | `AUTO` | `user_id` from JWT | `individual.tax.router.calculate_tax` |
+| `credit.health_check` | `personal_finance` | `READ` | `AUTO` | `user_id` from JWT | `credit.router.get_credit_profile` + `financial_health` |
+| `subscription.detect_recurring` | `subscriptions` | `READ` | `AUTO` | `user_id` from JWT | `ml.recurring.detector.detect_recurring_expenses` |
+| `subscription.commit_create` | `subscriptions` | `ROUTINE_MUTATION` | `APPROVAL_REQUIRED` | JWT + Approval Gateway | `subscriptions.router.create_subscription` |
+| `plan.personalized_advice` | `planning` | `READ` | `AUTO` | `user_id` from JWT | `recommendations.planner.generate_personalized_plan` |
+| `calculator.sip_and_loan` | `planning` | `READ` | `AUTO` | Authenticated user | Deterministic SIP / Goal-SIP / EMI prepayment engine |
+| `emergency_fund.check` | `planning` | `READ` | `AUTO` | `user_id` from JWT | Liquid net worth vs essential expenses coverage |
+| `business.invoices_list` | `business_cfo` | `READ` | `AUTO` | Org + `read` | `sales.invoice_service.list_invoices` + `receivables_service` |
+| `business.commit_create_invoice` | `business_cfo` | `SENSITIVE_MUTATION` | `APPROVAL_REQUIRED` | Org + `create` + Approval | `sales.invoice_service.create_invoice` (auto-journaled) |
+| `business.gst_summary` | `business_cfo` | `READ` | `AUTO` | Org + `view_statements` | `finance.gst_service.get_gst_summary` + compliance |
+| `business.health_and_credit` | `business_ml` | `READ` | `AUTO` | Org + `access_ai_cfo` | `finance.health_service` + `ml.credit_risk_service` |
+| `business.trial_balance` | `business_cfo` | `READ` | `AUTO` | Org + `view_statements` | `accounting.trial_balance_service.get_trial_balance` |
+| `business.reconcile_suggest` | `business_ml` | `READ` | `AUTO` | Org + `read` | `ml.reconciliation_service.suggest_reconciliation_matches` |
+| `business.payroll_summary` | `business_cfo` | `READ` | `AUTO` | Org + `view_statements` | `payroll.payroll_service.list_payroll_runs` |

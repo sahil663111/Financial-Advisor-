@@ -13,6 +13,7 @@ import re
 from typing import Any, Optional
 
 from app.config import settings
+from app.jarvis.personality import JARVIS_PERSONA
 from app.individual.ai_lab.langgraph_advisor import _extract_twin_query_params
 from app.individual.ai_lab.nlp_engine import _extract_amount, parse_financial_text
 from app.jarvis.schemas import (
@@ -155,6 +156,18 @@ def build_deterministic_plan(
     first_name = _user_first_name(user, user_prefs)
     name_suffix = f", {first_name}" if first_name else ""
     day_period = _local_day_period(context.timezone)
+
+    # Resolve only the immediately preceding, server-owned read-only offer.
+    # This is never an approval path for a pending mutation.
+    if (q_clean in {"yes", "yes please", "yes, please", "yes do that", "do that", "please do", "go ahead"}
+            and turn_state.get("pending_read_offer") == "expense_compare"
+            and not turn_state.get("pending_proposal")):
+        return ExecutionPlan(
+            intent="compare_monthly_spending", dialogue_mode=DialogueDecisionType.FOLLOW_UP,
+            steps=[PlannedStep(step_id="s1", tool="expense.compare_monthly",
+                arguments={"period_a": "this_month", "period_b": "last_month"},
+                rationale="Run the read-only spending comparison just offered in this thread.")],
+        )
 
     # ── 1. Conversational Greetings, Social & Lifecycle Controls (NEVER emit financial tools) ──
     if re.fullmatch(
@@ -364,6 +377,14 @@ def build_deterministic_plan(
             )
         cat = _detect_category(q_clean)
         pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%", q_clean)
+        date_hint = _detect_date_preset(q_clean)
+        if not cat and not pct_match and "reduce" not in q_clean and not date_hint and "lately" not in q_clean and "overspending" not in q_clean:
+            return ExecutionPlan(
+                intent="offer_spending_analysis", dialogue_mode=DialogueDecisionType.FINANCIAL_ADVICE,
+                direct_response=("We can review recurring bills and the categories that changed most. "
+                    "Would you like me to compare your recorded spending this month with last month?"),
+                expecting_follow_up=True, steps=[],
+            )
         intent_name = "advise_budget_reduction" if pct_match or "reduce" in q_clean else "advise_spending"
         return ExecutionPlan(
             intent=intent_name,
@@ -578,6 +599,147 @@ def build_deterministic_plan(
             ],
         )
 
+    # ── 8b. Extended Business Operations, Accounting, Payroll & ML Reconciliation ──
+    _org_hint = context.active_org_id or turn_state.get("last_org_id")
+    _is_pure_nav = bool(
+        re.search(
+            r"(?:^|(?:can you|could you|please|now|hey jarvis,?)\s+)(?:open|go\s+to|navigate|take\s+me\s+to|switch\s+to)\b",
+            q,
+        )
+    )
+
+    if any(k in q for k in ("create invoice", "issue invoice", "generate invoice", "bill client")):
+        amt, _ = _extract_amount(text)
+        m_cust = re.search(r"\bfor\s+([A-Za-z0-9 &.,'-]{2,60}?)(?:\s+(?:for|of|worth|amount|gst|@|at|₹|rs|inr)\b|$)", text, re.I)
+        cust_name = m_cust.group(1).strip(" ,.") if m_cust else None
+        if amt is None or amt <= 0:
+            return ExecutionPlan(
+                intent="create_business_invoice",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question="What ₹ amount should the client invoice be issued for?",
+            )
+        if not cust_name:
+            return ExecutionPlan(
+                intent="create_business_invoice",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question=f"Which customer should I issue the ₹{amt:,.0f} invoice to?",
+            )
+        m_gst = re.search(r"(\d+(?:\.\d+)?)\s*%\s*gst", q)
+        gst_pct = float(m_gst.group(1)) if m_gst else 18.0
+        return ExecutionPlan(
+            intent="create_business_invoice",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.commit_create_invoice",
+                    arguments={
+                        "org_id": _org_hint,
+                        "customer_name": cust_name,
+                        "item_description": f"Services for {cust_name}",
+                        "quantity": 1.0,
+                        "unit_price": float(amt),
+                        "gst_rate_pct": min(28.0, max(0.0, gst_pct)),
+                    },
+                    rationale="Stage GST-calculated client invoice with double-entry ledger posting for approval.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and "gst" in q and any(k in q for k in ("summary", "liability", "itc", "payable", "calendar", "filing", "how much")):
+        return ExecutionPlan(
+            intent="business_gst_summary",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.gst_summary",
+                    arguments={"org_id": _org_hint, "months": 1},
+                    rationale="Compute business Output GST, Input Tax Credit, and net liability.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and "trial balance" in q:
+        return ExecutionPlan(
+            intent="business_trial_balance",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.trial_balance",
+                    arguments={"org_id": _org_hint},
+                    rationale="Verify double-entry accounting Trial Balance.",
+                )
+            ],
+        )
+
+    if "reconcil" in q:
+        amt, _ = _extract_amount(text)
+        if amt is None or amt <= 0:
+            return ExecutionPlan(
+                intent="business_reconcile_suggest",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question="What transaction ₹ amount and description should I match against open invoices/bills?",
+            )
+        direction = "DEBIT" if any(k in q for k in ("debit", "paid", "outflow", "vendor", "bill")) else "CREDIT"
+        return ExecutionPlan(
+            intent="business_reconcile_suggest",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.reconcile_suggest",
+                    arguments={
+                        "org_id": _org_hint,
+                        "amount": float(amt),
+                        "description": text[:200],
+                        "direction": direction,
+                    },
+                    rationale="Run ML text+amount bank reconciliation matching.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and "payroll" in q and any(k in q for k in ("summary", "run", "headcount", "employee", "payout", "total", "status")):
+        return ExecutionPlan(
+            intent="business_payroll_summary",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.payroll_summary",
+                    arguments={"org_id": _org_hint},
+                    rationale="Summarize organization payroll runs and employee headcount.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and (("business health" in q) or ("business" in q and "credit risk" in q)):
+        return ExecutionPlan(
+            intent="business_health_and_credit",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.health_and_credit",
+                    arguments={"org_id": _org_hint},
+                    rationale="Evaluate organization Business Health Score and credit risk.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and any(k in q for k in ("invoice", "receivable")) and any(k in q for k in ("list", "show", "aging", "open", "status", "check")):
+        status_filter = "OVERDUE" if "overdue" in q else ("PAID" if "paid" in q else None)
+        return ExecutionPlan(
+            intent="business_invoices_list",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.invoices_list",
+                    arguments={"org_id": _org_hint, "status": status_filter},
+                    rationale="List organization invoices and receivables aging.",
+                )
+            ],
+        )
+
     # ── 9. Contextual spike question ──
     if "spike" in q:
         cat_hint = context.selected_values.get("category") or context.filters.get("category")
@@ -691,6 +853,93 @@ def build_deterministic_plan(
             ],
         )
 
+    # ── 12b. Personal Income, Investment & Subscription Creation ──
+    if any(v in q for v in ("add ", "log ", "record ")) and any(k in q for k in ("income", "salary", "earnings", "freelance")) and "summary" not in q:
+        amt, _ = _extract_amount(text)
+        if amt is None or amt <= 0:
+            return ExecutionPlan(
+                intent="record_income",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question="How much ₹ income would you like to record?",
+            )
+        src = "SALARY" if "salary" in q else ("FREELANCE" if "freelance" in q else ("DIVIDEND" if "dividend" in q else "OTHER"))
+        return ExecutionPlan(
+            intent="record_income",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="income.commit_create",
+                    arguments={
+                        "source": src,
+                        "amount": float(amt),
+                        "frequency": "MONTHLY",
+                        "description": text[:160].strip(),
+                    },
+                    rationale="Stage income record for explicit confirmation.",
+                )
+            ],
+        )
+
+    if any(k in q for k in ("add investment", "log investment", "record investment", "add holding", "add mutual fund", "add etf")):
+        amt, _ = _extract_amount(text)
+        m_units = re.search(r"(\d+(?:\.\d+)?)\s*(?:units?|shares?)", q)
+        qty = float(m_units.group(1)) if m_units else 1.0
+        if amt is None or amt <= 0:
+            return ExecutionPlan(
+                intent="create_investment",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question="What purchase price per unit (in ₹) should I use for that holding?",
+            )
+        atype = "ETF" if "etf" in q else ("STOCKS" if "stock" in q else ("FD" if "fd" in q or "fixed deposit" in q else ("GOLD" if "gold" in q else "MUTUAL_FUNDS")))
+        m_name = re.search(r"(?:of|for)\s+([A-Za-z0-9 &.-]{2,50}?)(?:\s+(?:at|@|for|worth|₹|rs|inr)\b|$)", text, re.I)
+        hname = m_name.group(1).strip() if m_name else f"{atype.replace('_', ' ').title()} Holding"
+        return ExecutionPlan(
+            intent="create_investment",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="investment.commit_create",
+                    arguments={
+                        "asset_type": atype,
+                        "name": hname,
+                        "quantity": qty,
+                        "purchase_price": float(amt),
+                    },
+                    rationale="Stage investment holding for explicit confirmation.",
+                )
+            ],
+        )
+
+    if any(v in q for v in ("add ", "create ", "new ", "track ")) and "subscription" in q:
+        amt, _ = _extract_amount(text)
+        if amt is None or amt <= 0:
+            return ExecutionPlan(
+                intent="create_subscription",
+                dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                clarification_needed=True,
+                clarification_question="What is the recurring ₹ amount for that subscription?",
+            )
+        cycle = "YEARLY" if ("yearly" in q or "annual" in q) else ("QUARTERLY" if "quarterly" in q else "MONTHLY")
+        cleaned_sub = re.sub(r"\b(add|create|new|track|monthly|yearly|annual|quarterly|subscription|bill|for|of|₹|rs|inr)\b|\d+(?:,\d+)*(?:\.\d+)?", " ", q, flags=re.I)
+        sub_name = " ".join(cleaned_sub.split()).title() or "Recurring Subscription"
+        return ExecutionPlan(
+            intent="create_subscription",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="subscription.commit_create",
+                    arguments={
+                        "name": sub_name[:80],
+                        "amount": float(amt),
+                        "billing_cycle": cycle,
+                    },
+                    rationale="Stage recurring subscription for explicit confirmation.",
+                )
+            ],
+        )
+
     # ── 13. Expense creation ──
     if any(v in q for v in ("add ", "log ", "record ", "spent ", "paid ")) and not any(k in q for k in ("open ", "show ", "navigate", "go to", "filter")):
         parsed = parse_financial_text(text, feedback_rows=feedback_rows)
@@ -740,6 +989,135 @@ def build_deterministic_plan(
                 )
             ],
         )
+
+    # ── 14b. Extended Personal Reads, ML Insights & Calculators (non-nav queries) ──
+    if not _is_pure_nav:
+        if any(k in q for k in ("calculate sip", "sip calculator", "goal sip", "calculate emi", "loan emi", "emi calculator")) or (
+            ("sip" in q or "emi" in q or "loan" in q) and any(v in q for v in ("calculate", "compute", "prepay"))
+        ):
+            amt, _ = _extract_amount(text)
+            if amt is None or amt <= 0:
+                return ExecutionPlan(
+                    intent="calculator_sip_loan",
+                    dialogue_mode=DialogueDecisionType.CLARIFICATION,
+                    clarification_needed=True,
+                    clarification_question="What ₹ monthly SIP or loan principal amount should I calculate?",
+                )
+            mode = "EMI" if ("emi" in q or "loan" in q) else ("GOAL_SIP" if ("goal" in q or "reach" in q or "target" in q) else "SIP")
+            m_yrs = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)", q)
+            years = float(m_yrs.group(1)) if m_yrs else (20.0 if mode == "EMI" else 10.0)
+            m_rate = re.search(r"(\d+(?:\.\d+)?)\s*%", q)
+            rate = float(m_rate.group(1)) if m_rate else (8.5 if mode == "EMI" else 12.0)
+            m_pre = re.search(r"prepay(?:ment)?\s*(?:of\s*)?(?:₹|rs\.?|inr)?\s*(\d+(?:,\d+)*(?:\.\d+)?)", q)
+            extra_pre = float(m_pre.group(1).replace(",", "")) if m_pre else 0.0
+            return ExecutionPlan(
+                intent="calculator_sip_loan",
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool="calculator.sip_and_loan",
+                        arguments={
+                            "mode": mode,
+                            "amount": float(amt),
+                            "annual_rate_pct": min(50.0, max(0.1, rate)),
+                            "years": min(50.0, max(0.5, years)),
+                            "extra_monthly_prepayment": extra_pre,
+                        },
+                        rationale=f"Run deterministic {mode} financial calculation.",
+                    )
+                ],
+            )
+
+        if "emergency fund" in q and any(k in q for k in ("check", "status", "cover", "readiness", "enough", "shortfall", "how many months")):
+            m_mo = re.search(r"(\d+)\s*[- ]?month", q)
+            t_months = int(m_mo.group(1)) if m_mo else 6
+            amt, _ = _extract_amount(text)
+            return ExecutionPlan(
+                intent="emergency_fund_check",
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool="emergency_fund.check",
+                        arguments={
+                            "target_months": min(24, max(3, t_months)),
+                            "monthly_essential_expense": float(amt) if amt and amt > 0 else None,
+                        },
+                        rationale="Check emergency fund coverage months.",
+                    )
+                ],
+            )
+
+        if ("avalanche" in q or "snowball" in q or "debt payoff" in q) or (
+            "net worth" in q and any(k in q for k in ("what is", "summary", "check", "calculate"))
+        ):
+            amt, _ = _extract_amount(text)
+            return ExecutionPlan(
+                intent="net_worth_summary",
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool="net_worth.summary",
+                        arguments={"extra_monthly": float(amt) if amt and amt > 0 else 0.0},
+                        rationale="Compute net worth and Avalanche vs Snowball debt payoff plan.",
+                    )
+                ],
+            )
+
+        if "income" in q and any(k in q for k in ("summary", "earned", "how much", "total", "stream", "salary")):
+            return ExecutionPlan(
+                intent="income_summary",
+                steps=[PlannedStep(step_id="s1", tool="income.summary", arguments={}, rationale="Summarize personal income streams.")],
+            )
+
+        if any(k in q for k in ("portfolio", "holdings")) and any(k in q for k in ("summary", "value", "performance", "pnl", "return", "allocation", "how")):
+            return ExecutionPlan(
+                intent="portfolio_summary",
+                steps=[PlannedStep(step_id="s1", tool="investment.portfolio_summary", arguments={}, rationale="Summarize investment holdings and returns.")],
+            )
+
+        if "tax" in q and any(k in q for k in ("estimate", "calculate", "old vs new", "regime", "liability", "how much tax")):
+            amt, _ = _extract_amount(text)
+            return ExecutionPlan(
+                intent="tax_estimate",
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool="tax.estimate",
+                        arguments={"gross_income": float(amt) if amt and amt > 0 else None},
+                        rationale="Compare FY 2024-25 Old vs New Regime income tax.",
+                    )
+                ],
+            )
+
+        if any(k in q for k in ("credit score", "credit profile", "financial health score", "health score check", "check my financial health")):
+            return ExecutionPlan(
+                intent="credit_health_check",
+                steps=[PlannedStep(step_id="s1", tool="credit.health_check", arguments={}, rationale="Check Financial Health Score and credit status.")],
+            )
+
+        if any(k in q for k in ("detect recurring", "scan recurring", "find recurring", "recurring pattern", "cadence")):
+            return ExecutionPlan(
+                intent="subscription_detect_recurring",
+                steps=[PlannedStep(step_id="s1", tool="subscription.detect_recurring", arguments={}, rationale="Run ML cadence detection on historical expenses.")],
+            )
+
+        if any(k in q for k in ("personalized plan", "age-based plan", "glide path", "asset allocation plan")):
+            m_age = re.search(r"\bage\s*(\d{2})\b", q)
+            risk = "AGGRESSIVE" if "aggressive" in q else ("CONSERVATIVE" if "conservative" in q else None)
+            return ExecutionPlan(
+                intent="personalized_plan_advice",
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool="plan.personalized_advice",
+                        arguments={
+                            "age": int(m_age.group(1)) if m_age else None,
+                            "risk_preference": risk,
+                        },
+                        rationale="Generate age-based personalized allocation plan.",
+                    )
+                ],
+            )
 
     # ── 15. Multi-step Navigation + Date/Category Filter + Highlight ──
     target_page = None
@@ -909,7 +1287,7 @@ async def build_execution_plan(
             f"User message: {raw_text}"
         )
         try:
-            raw_json = await generate_text(prompt, system_prompt="Output valid JSON only.")
+            raw_json = await generate_text(prompt, system_prompt=JARVIS_PERSONA + "Output valid JSON only.")
             parsed = json.loads(strip_json_fences(raw_json))
             d_mode_raw = str(parsed.get("dialogue_mode") or "TASK_REQUEST").upper()
             try:

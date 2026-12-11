@@ -698,3 +698,221 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
             hello = ws.receive_json()
             self.assertEqual(hello["type"], "ws.connected")
             self.assertEqual(hello["user_id"], u["user"]["id"])
+
+    async def test_extended_58_tools_personal_workflows_and_calculators(self):
+        from app.jarvis.tools.registry import TOOL_REGISTRY
+
+        self.assertGreaterEqual(len(TOOL_REGISTRY), 50)
+        self.assertEqual(len(TOOL_REGISTRY), 58)
+
+        u = self._register_user("extended_personal@example.com")
+        headers = {"X-Access-Token": u["access_token"]}
+        ctx = {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}
+
+        caps = self.client.get("/api/v1/jarvis/capabilities", headers=headers).json()
+        self.assertEqual(len(caps["tools"]), 58)
+
+        # 1. Income creation (approval gated) + Income summary
+        inc_cmd = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Log salary income of ₹120000", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(inc_cmd["status"], "AWAITING_APPROVAL")
+        inc_ap = inc_cmd["pending_approvals"][0]
+        self.assertEqual(inc_ap["tool_name"], "income.commit_create")
+        inc_dec = self.client.post(
+            f"/api/v1/jarvis/approvals/{inc_ap['id']}/decision",
+            json={"decision": "APPROVE", "expected_digest": inc_ap["digest"]},
+            headers=headers,
+        ).json()
+        self.assertTrue(inc_dec["executed"])
+
+        inc_sum = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Show my income summary", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(inc_sum["status"], "COMPLETED")
+        self.assertGreaterEqual(inc_sum["step_results"][0]["result"]["this_month_total"], 120000.0)
+
+        # 2. Investment creation (approval gated) + Portfolio summary + chart
+        inv_cmd = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Add investment 10 units of Nifty 50 ETF at ₹250", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(inv_cmd["status"], "AWAITING_APPROVAL")
+        inv_ap = inv_cmd["pending_approvals"][0]
+        self.assertEqual(inv_ap["tool_name"], "investment.commit_create")
+        self.client.post(
+            f"/api/v1/jarvis/approvals/{inv_ap['id']}/decision",
+            json={"decision": "APPROVE", "expected_digest": inv_ap["digest"]},
+            headers=headers,
+        )
+        port_sum = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Show my portfolio performance", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(port_sum["status"], "COMPLETED")
+        self.assertEqual(port_sum["step_results"][0]["result"]["portfolio_summary"]["total_value"], 2500.0)
+
+        # 3. Net worth + Debt payoff + Emergency fund check
+        await self.db.net_worth_items.insert_many([
+            {"user_id": u["user"]["id"], "item_type": "ASSET", "category": "SAVINGS", "name": "Bank FD", "amount": 297500.0, "is_liquid": True},
+            {"user_id": u["user"]["id"], "item_type": "LIABILITY", "category": "CREDIT_CARD", "name": "Card", "amount": 50000.0, "interest_rate": 36.0, "monthly_emi": 5000.0},
+        ])
+        nw_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Compare avalanche vs snowball debt payoff with ₹5000 extra", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(nw_res["status"], "COMPLETED")
+        self.assertEqual(nw_res["step_results"][0]["result"]["net_worth_summary"]["net_worth"], 250000.0)
+
+        ef_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Check my 6 month emergency fund readiness for ₹40000 monthly expenses", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(ef_res["status"], "COMPLETED")
+        self.assertEqual(ef_res["step_results"][0]["result"]["status_label"], "ADEQUATE")
+
+        # 4. Tax estimation + Credit & Health check + Personalized plan
+        tax_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Estimate my income tax on ₹1500000", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(tax_res["status"], "COMPLETED")
+        self.assertIn(tax_res["step_results"][0]["result"]["recommended_regime"], ("OLD", "NEW"))
+
+        ch_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Check my financial health score", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(ch_res["status"], "COMPLETED")
+        self.assertIn("score", ch_res["step_results"][0]["result"]["financial_health"])
+
+        plan_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Generate my age-based personalized plan for age 30 aggressive", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(plan_res["status"], "COMPLETED")
+
+        # 5. Subscription creation + ML recurring detection
+        sub_cmd = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Add monthly Netflix subscription for ₹649", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(sub_cmd["status"], "AWAITING_APPROVAL")
+        sub_ap = sub_cmd["pending_approvals"][0]
+        self.assertEqual(sub_ap["tool_name"], "subscription.commit_create")
+        self.client.post(
+            f"/api/v1/jarvis/approvals/{sub_ap['id']}/decision",
+            json={"decision": "APPROVE", "expected_digest": sub_ap["digest"]},
+            headers=headers,
+        )
+        now = datetime.utcnow()
+        for days_ago in (90, 60, 30):
+            await self.db.expenses.insert_one({
+                "user_id": u["user"]["id"],
+                "amount": 999.0,
+                "category": "BILLS",
+                "merchant": "FiberNet",
+                "description": "FiberNet Broadband",
+                "date": now - timedelta(days=days_ago),
+                "payment_method": "UPI",
+            })
+        rec_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Detect recurring patterns in my spending", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(rec_res["status"], "COMPLETED")
+
+        # 6. SIP & Loan EMI calculators
+        sip_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Calculate SIP of ₹15000 for 10 years at 12%", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(sip_res["status"], "COMPLETED")
+        self.assertGreater(sip_res["step_results"][0]["result"]["maturity_value"], 3000000.0)
+
+        emi_res = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Calculate EMI on ₹2500000 loan for 20 years at 8.5% with prepayment of ₹10000", "frontend_context": ctx},
+            headers=headers,
+        ).json()
+        self.assertEqual(emi_res["status"], "COMPLETED")
+        self.assertGreater(emi_res["step_results"][0]["result"]["interest_saved"], 0.0)
+
+    async def test_extended_business_tools_invoice_gst_trial_balance_reconcile_and_payroll(self):
+        owner = self._register_user("biz_ext@example.com")
+        stranger = self._register_user("biz_ext_stranger@example.com")
+        owner_headers = {"X-Access-Token": owner["access_token"]}
+        stranger_headers = {"X-Access-Token": stranger["access_token"]}
+        org_id = self._create_org(owner["access_token"], "Extended Biz Co")
+        ctx = {"page_key": "business_dashboard", "current_path": "/business/dashboard", "active_org_id": org_id, "filters": {}}
+
+        # Seed a customer in org
+        cust_res = self.client.post(
+            f"/api/v1/business/organizations/{org_id}/customers",
+            json={"name": "Acme Corp", "email": "billing@acmecorp.test", "payment_terms_days": 30},
+            headers=owner_headers,
+        )
+        self.assertIn(cust_res.status_code, (200, 201), cust_res.text)
+
+        # 1. Invoice creation via JARVIS approval + ledger posting
+        inv_cmd = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Issue invoice for Acme Corp for ₹10000", "frontend_context": ctx},
+            headers=owner_headers,
+        ).json()
+        self.assertEqual(inv_cmd["status"], "AWAITING_APPROVAL")
+        ap = inv_cmd["pending_approvals"][0]
+        self.assertEqual(ap["tool_name"], "business.commit_create_invoice")
+        inv_dec = self.client.post(
+            f"/api/v1/jarvis/approvals/{ap['id']}/decision",
+            json={"decision": "APPROVE", "expected_digest": ap["digest"]},
+            headers=owner_headers,
+        ).json()
+        self.assertTrue(inv_dec["executed"])
+        created_inv = inv_dec["result"]["invoice"]
+        self.assertEqual(created_inv["total_amount"], 11800.0)
+
+        # 2. List invoices, GST summary, Trial Balance, Health & Credit, ML Reconcile, Payroll
+        for prompt, expected_tool in [
+            ("List open business invoices", "business.invoices_list"),
+            ("Show business GST summary", "business.gst_summary"),
+            ("Check business trial balance", "business.trial_balance"),
+            ("Check business health score and credit risk", "business.health_and_credit"),
+            ("Reconcile bank credit ₹11800 from Acme Corp", "business.reconcile_suggest"),
+            ("Show business payroll summary", "business.payroll_summary"),
+        ]:
+            res = self.client.post(
+                "/api/v1/jarvis/commands",
+                json={"text": prompt, "frontend_context": ctx},
+                headers=owner_headers,
+            ).json()
+            self.assertEqual(res["status"], "COMPLETED", f"Failed on {prompt}: {res}")
+            self.assertEqual(res["step_results"][0]["tool"], expected_tool)
+            if expected_tool == "business.trial_balance":
+                self.assertTrue(res["step_results"][0]["result"]["is_balanced"])
+            if expected_tool == "business.gst_summary":
+                self.assertEqual(res["step_results"][0]["result"]["output_gst"]["total"], 1800.0)
+            if expected_tool == "business.reconcile_suggest":
+                self.assertGreaterEqual(len(res["step_results"][0]["result"].get("suggestions", [])), 1)
+
+        # 3. Cross-organization unauthorized block
+        denied = self.client.post(
+            "/api/v1/jarvis/commands",
+            json={"text": "Show business GST summary", "frontend_context": ctx},
+            headers=stranger_headers,
+        ).json()
+        self.assertEqual(denied["status"], "BLOCKED")

@@ -61,7 +61,9 @@ Auditing the prior implementation identified concrete bugs along the live browse
   - `CONFIGURED_KEYS: 5`, `MODELS: gemini-3.6-flash -> fallback -> gemini-3.5-flash-lite`
   - Primary call: `GEMINI_PRIMARY_LIVE_OK` (`last_active_slot=1`, `last_active_model=gemini-3.6-flash`, `fallback_activations=0`)
   - Forced failure on slot 1 -> automatic failover: `GEMINI_FALLBACK_LIVE_OK` (`last_active_slot=2`, `last_active_model=gemini-3.5-flash-lite`, `fallback_activations=1`)
-- **Automated Regression Suite (Post Multi-Key Update)**:
-  - `pytest tests/ -v --tb=short`: **48 passed, 0 failed** (`123.43s`), including deterministic 5-key failover verification and `POST /api/v1/jarvis/voice/session?provider=gemini` readiness assertions.
-  - `scripts/eval_jarvis.py`: **330/330** (`0` failures; `p50=0.194 ms`, `p95=3.04 ms`).
-  - `scripts/eval_jarvis_v2.py`: **300/300** (`0` failures; `p50=0.067 ms`, `p95=0.38 ms`).
+- **Automated Regression Suite (Post 58-Tool Expansion)**:
+  - Registered JARVIS Tools: **58** distinct typed tools (`extra="forbid"` schemas, approval gating, org RBAC).
+  - `pytest tests/ -v --tb=short`: **52 passed, 0 failed** (`36.00s`), including end-to-end verification of all 19 extended personal, calculator, emergency fund, GST, trial balance, invoice creation, payroll, and ML reconciliation tools.
+  - `scripts/eval_jarvis.py`: **330/330** (`0` failures; `p50=0.294 ms`, `p95=4.222 ms`).
+  - `scripts/eval_jarvis_v2.py`: **300/300** (`0` failures; `p50=0.062 ms`, `p95=0.283 ms`).
+  - Frontend (`node --test`, `tsc --noEmit`, `eslint`, `npm run build`): **14/14** unit tests, `0` errors, `50/50` routes built.

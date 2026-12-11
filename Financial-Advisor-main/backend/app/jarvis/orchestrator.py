@@ -148,6 +148,11 @@ async def _node_plan(state: JarvisGraphState) -> dict[str, Any]:
         payload=plan.model_dump(),
         db=db,
     )
+    # A single-use contextual read offer; unrelated turns clear it. No mutation
+    # permission or generated presentation metadata is persisted here.
+    await update_thread_turn_state(user["_id"], state["thread_id"], {
+        "pending_read_offer": "expense_compare" if plan.intent == "offer_spending_analysis" else None,
+    }, db)
 
     if plan.clarification_needed:
         q_text = plan.clarification_question or "Could you clarify the missing details?"
@@ -283,6 +288,16 @@ async def _node_execute_steps(state: JarvisGraphState) -> dict[str, Any]:
                 summary = f"Set {validated_args['category']} monthly budget limit to ₹{validated_args['monthly_limit']:,.0f}"
             elif step.tool == "alert.commit_create":
                 summary = f"Enable proactive alert '{validated_args['name']}'"
+            elif step.tool == "income.commit_create":
+                summary = f"Record ₹{validated_args['amount']:,.0f} {validated_args['source']} income ({validated_args['description']})"
+            elif step.tool == "investment.commit_create":
+                summary = f"Add {validated_args['quantity']:g} unit(s) of {validated_args['name']} ({validated_args['asset_type']}) at ₹{validated_args['purchase_price']:,.2f}"
+            elif step.tool == "subscription.commit_create":
+                summary = f"Create {validated_args['billing_cycle'].lower()} subscription '{validated_args['name']}' for ₹{validated_args['amount']:,.0f}"
+            elif step.tool == "business.commit_create_invoice":
+                target_cust = validated_args.get("customer_name") or validated_args.get("customer_id") or "customer"
+                total_est = float(validated_args["quantity"]) * float(validated_args["unit_price"]) * (1.0 + float(validated_args["gst_rate_pct"]) / 100.0)
+                summary = f"Issue invoice to {target_cust} for '{validated_args['item_description']}' (~₹{total_est:,.0f} incl. GST)"
             else:
                 summary = f"Execute {step.tool}: {step.rationale}"
 
