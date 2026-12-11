@@ -4,18 +4,14 @@ from typing import AsyncGenerator, Optional
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from bson import ObjectId
-import google.generativeai as genai
 
 from app.database import get_db
-from app.config import settings
 from app.business.rbac.dependencies import OrgContext, require_org_member
 from app.business.ai.schemas import SendMessageRequest
 from app.business.ai.tools import TOOL_DEFINITIONS, TOOL_FUNCTIONS
+from app.utils.llm import stream_chat_with_tools
 
 router = APIRouter(tags=["Business - AI CFO"])
-
-# Configure Gemini
-genai.configure(api_key=settings.LLM_API_KEY)
 
 SYSTEM_PROMPT = """You are a highly professional AI Virtual CFO and CA for a business.
 
@@ -130,58 +126,33 @@ async def send_message(
     ).sort("created_at", 1).limit(20)
     history = [doc async for doc in history_cursor]
     
-    chat_history = []
-    for msg in history[:-1]: # exclude the one we just saved
-        chat_history.append({"role": msg["role"], "parts": [msg["content"]]})
+    chat_history = [
+        {
+            "role": "user" if msg["role"].lower() == "user" else "assistant",
+            "content": msg["content"],
+        }
+        for msg in history[:-1]  # exclude the one we just saved
+    ]
 
-    # 3. Stream Generator
+    # 3. Stream Generator via unified LLM abstraction
     async def generate() -> AsyncGenerator[str, None]:
         try:
-            model = genai.GenerativeModel(
-                model_name=settings.LLM_MODEL,
-                system_instruction=SYSTEM_PROMPT,
-                tools=[{"function_declarations": TOOL_DEFINITIONS}]
-            )
-            chat = model.start_chat(history=chat_history)
-            
-            # Send message and handle tool calling loop
-            response = chat.send_message(request.message)
-
-            while response.parts:
-                part = response.parts[0]
-                if not (
-                    hasattr(part, "function_call")
-                    and part.function_call
-                    and getattr(part.function_call, "name", "")
-                ):
-                    break
-
-                fc = part.function_call
-                fn_name = fc.name
-                args = dict(fc.args) if fc.args else {}
-                
-                # Execute tool locally (pass org_id automatically)
+            async def _exec_tool(fn_name: str, fn_args: dict):
                 if fn_name in TOOL_FUNCTIONS:
-                    tool_res = await TOOL_FUNCTIONS[fn_name](ctx.org_id)
-                else:
-                    tool_res = {"error": f"Tool {fn_name} not found"}
+                    return await TOOL_FUNCTIONS[fn_name](ctx.org_id)
+                return {"error": f"Tool {fn_name} not found"}
 
-                # Provide result back to Gemini
-                response = chat.send_message(
-                    genai.protos.Part(
-                        function_response=genai.protos.FunctionResponse(
-                            name=fn_name,
-                            response={"result": json.dumps(tool_res, default=str)[:3000]}
-                        )
-                    )
-                )
-
-            # Finally, yield text chunks
             full_response = ""
-            for chunk in response:
-                if chunk.text:
-                    full_response += chunk.text
-                    yield f"data: {json.dumps({'content': chunk.text})}\n\n"
+            async for piece in stream_chat_with_tools(
+                system_prompt=SYSTEM_PROMPT,
+                history=chat_history,
+                user_message=request.message,
+                tool_definitions=TOOL_DEFINITIONS,
+                tool_executor=_exec_tool,
+                max_calls=5,
+            ):
+                full_response += piece
+                yield f"data: {json.dumps({'content': piece})}\n\n"
 
             # Save the final assistant message to DB
             await db.biz_ai_messages.insert_one({
@@ -191,7 +162,7 @@ async def send_message(
                 "content": full_response,
                 "created_at": datetime.utcnow()
             })
-            
+
             yield "data: [DONE]\n\n"
 
         except Exception as e:

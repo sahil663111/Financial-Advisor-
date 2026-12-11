@@ -20,3 +20,12 @@ Exact financial calculations (double-entry balancing, ledger running balances, G
 - **Joint Simulation:** Evaluates safe monthly owner withdrawal limits, hiring affordability, and personal goal impact under correlated business/personal shocks.
 - **Financial Evidence Graph:** Traces every metric back to source record counts, receivables, payroll, vendor bills, tax reserves, and ML model metadata.
 - **Controlled Action Proposals:** Generates actionable recommendations (`PENDING_APPROVAL`) that require explicit human approval or rejection via `POST /api/v1/twin/proposals/{id}/decide`.
+
+## 4. Unified Agentic Orchestration, LLM Layer & Monitoring
+- **Unified Multi-Provider LLM (`app/utils/llm.py`):** Individual AI Advisor, Business AI CFO, Daily Executive Summary Scheduler, and LangGraph synthesizer all route through shared `stream_chat_with_tools` / `generate_text` / `generate_vision_text` abstractions (Gemini, OpenAI-compatible/LM Studio, and OpenRouter via SDK or `httpx` fallback).
+- **LangGraph Financial OS Graph (`app/individual/ai_lab/langgraph_advisor.py`):** Supports `CASHFLOW`, `AGE_PLAN`, `SIMULATION`, `BUSINESS` (`business_cfo_agent` connecting cashflow forecast, invoice delay ML, credit risk, and business stress testing), `TWIN` (`financial_twin_agent` invoking joint owner–business simulations), and `ALL` audit routes.
+- **Feedback-Driven NLP + ML Pipeline (`app/individual/ai_lab/nlp_engine.py`):** Combines entity extraction (`₹`/`k`/`L`, merchant, payment method, date) with `ExpenseClassifier` (`tfidf-logreg-v2`) trained on per-user correction feedback (`db.expense_classifier_feedback`).
+- **Evaluation & ML Monitoring Endpoints:**
+  - `GET /api/v1/individual/ai-lab/eval`: Evaluates live NLP entity parsing and classification accuracy across labeled Indian financial utterances.
+  - `GET /api/v1/business/organizations/{org_id}/ml/monitoring`: Tracks invoice-delay training coverage/MAE, cashflow forecast model selection/MAE, reconciliation approval rates, and expense-classification feedback volume.
+- **MCP Security & Collections Indexing:** `call_mcp_tool` strictly enforces `current_user["email"]` ownership (`403` on cross-user email mismatches), and `app/database.py` creates indexes for `ind_budgets`, `savings_pots`, `ind_subscriptions`, `net_worth_items`, and `simulation_scenarios`.

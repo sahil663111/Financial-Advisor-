@@ -21,6 +21,7 @@ from app.business.ml import health_score_service
 from app.business.ml import invoice_delay_service
 from app.business.ml import reconciliation_service
 from app.business.ml import stress_service
+from app.business.ml import monitoring as ml_monitoring
 from app.ml.recurring.detector import detect_recurring_expenses
 
 router = APIRouter(tags=["Business - ML Intelligence"])
@@ -148,3 +149,12 @@ async def run_stress_test(
 ):
     """Run cash-flow early warning and shock stress test."""
     return await stress_service.run_business_stress_test(ctx.org_id, req, db)
+
+
+@router.get("/organizations/{org_id}/ml/monitoring")
+async def get_ml_monitoring(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Inspect ML model versions, training sources, backtest MAE, and anomaly metrics."""
+    return await ml_monitoring.get_ml_monitoring_summary(ctx.org_id, db)

@@ -96,6 +96,28 @@ async def run_chat_with_tools(
     )
 
 
+async def _httpx_openai_chat_completion(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    import httpx
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {"model": model, "messages": messages}
+    if tools:
+        payload["tools"] = tools
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
 async def _run_openai_chat(
     system_prompt: str,
     history: list[dict[str, str]],
@@ -104,7 +126,6 @@ async def _run_openai_chat(
     tool_executor: ToolExecutor,
     max_calls: int,
 ) -> str:
-    client = _get_openai_client()
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for msg in history:
         role = "user" if msg.get("role", "").lower() == "user" else "assistant"
@@ -116,6 +137,46 @@ async def _run_openai_chat(
         if tool_definitions
         else None
     )
+
+    if AsyncOpenAI is None:
+        # Pure httpx OpenAI-compatible fallback
+        for _ in range(max_calls):
+            data = await _httpx_openai_chat_completion(
+                settings.LLM_BASE_URL,
+                settings.LLM_API_KEY or "lm-studio",
+                settings.LLM_MODEL,
+                messages,
+                tools=openai_tools,
+            )
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return strip_think_tags(msg.get("content") or "")
+            messages.append(msg)
+            for tc in tool_calls:
+                fn_name = tc["function"]["name"]
+                try:
+                    fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    fn_args = {}
+                try:
+                    tool_res = await tool_executor(fn_name, fn_args)
+                except Exception as e:
+                    tool_res = {"error": str(e)}
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id") or fn_name,
+                    "content": json.dumps(tool_res, default=str)[:3000],
+                })
+        final_data = await _httpx_openai_chat_completion(
+            settings.LLM_BASE_URL,
+            settings.LLM_API_KEY or "lm-studio",
+            settings.LLM_MODEL,
+            messages,
+        )
+        return strip_think_tags(final_data["choices"][0]["message"].get("content") or "")
+
+    client = _get_openai_client()
 
     for _ in range(max_calls):
         kwargs: dict[str, Any] = {
@@ -193,14 +254,25 @@ async def stream_chat_with_tools(
     """
     Stream assistant text chunks in real time while resolving any tool calls.
     """
-    if is_gemini_provider():
-        text = await _run_gemini_chat(
-            system_prompt=system_prompt,
-            history=history,
-            user_message=user_message,
-            tool_definitions=tool_definitions,
-            tool_executor=tool_executor,
-            max_calls=max_calls,
+    if is_gemini_provider() or AsyncOpenAI is None:
+        text = await (
+            _run_gemini_chat(
+                system_prompt=system_prompt,
+                history=history,
+                user_message=user_message,
+                tool_definitions=tool_definitions,
+                tool_executor=tool_executor,
+                max_calls=max_calls,
+            )
+            if is_gemini_provider()
+            else _run_openai_chat(
+                system_prompt=system_prompt,
+                history=history,
+                user_message=user_message,
+                tool_definitions=tool_definitions,
+                tool_executor=tool_executor,
+                max_calls=max_calls,
+            )
         )
         chunk_size = 12
         for i in range(0, len(text), chunk_size):
@@ -376,31 +448,51 @@ async def _run_gemini_chat(
 
 
 async def generate_text(prompt: str, system_prompt: Optional[str] = None) -> str:
-    """Generate a single text completion from the configured LLM provider."""
-    if is_gemini_provider():
-        _configure_gemini()
-        model = genai.GenerativeModel(
-            model_name=settings.LLM_MODEL,
-            system_instruction=system_prompt,
-        )
-        response = await model.generate_content_async(prompt)
-        return response.text or ""
-
-    client = _get_openai_client()
+    """Generate a single text completion from the configured LLM provider (with OpenRouter fallback)."""
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
 
-    kwargs: dict[str, Any] = {
-        "model": settings.LLM_MODEL,
-        "messages": messages,
-    }
-    if settings.LLM_REASONING_EFFORT:
-        kwargs["reasoning_effort"] = settings.LLM_REASONING_EFFORT
+    try:
+        if is_gemini_provider():
+            _configure_gemini()
+            model = genai.GenerativeModel(
+                model_name=settings.LLM_MODEL,
+                system_instruction=system_prompt,
+            )
+            response = await model.generate_content_async(prompt)
+            return response.text or ""
 
-    resp = await client.chat.completions.create(**kwargs)
-    return strip_think_tags(resp.choices[0].message.content or "")
+        if AsyncOpenAI is None:
+            data = await _httpx_openai_chat_completion(
+                settings.LLM_BASE_URL,
+                settings.LLM_API_KEY or "lm-studio",
+                settings.LLM_MODEL,
+                messages,
+            )
+            return strip_think_tags(data["choices"][0]["message"].get("content") or "")
+
+        client = _get_openai_client()
+        kwargs: dict[str, Any] = {
+            "model": settings.LLM_MODEL,
+            "messages": messages,
+        }
+        if settings.LLM_REASONING_EFFORT:
+            kwargs["reasoning_effort"] = settings.LLM_REASONING_EFFORT
+
+        resp = await client.chat.completions.create(**kwargs)
+        return strip_think_tags(resp.choices[0].message.content or "")
+    except Exception:
+        if settings.OPENROUTER_API_KEY:
+            data = await _httpx_openai_chat_completion(
+                "https://openrouter.ai/api/v1",
+                settings.OPENROUTER_API_KEY,
+                settings.OPENROUTER_MODEL,
+                messages,
+            )
+            return strip_think_tags(data["choices"][0]["message"].get("content") or "")
+        raise
 
 
 async def generate_vision_text(image_bytes: bytes, mime_type: str, prompt: str) -> str:

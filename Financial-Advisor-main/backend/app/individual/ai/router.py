@@ -5,16 +5,12 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from bson import ObjectId
-import google.generativeai as genai
 from app.auth.dependencies import get_current_user
 from app.database import get_db
-from app.config import settings
 from app.individual.ai.tools.financial_tools import TOOL_DEFINITIONS, TOOL_FUNCTIONS
+from app.utils.llm import generate_text, stream_chat_with_tools
 
 router = APIRouter(prefix="/ai", tags=["Individual - AI Advisor"])
-
-# Configure Gemini
-genai.configure(api_key=settings.LLM_API_KEY)
 
 SYSTEM_PROMPT = """You are a professional AI Financial Advisor for an Indian individual user.
 
@@ -162,81 +158,37 @@ async def send_message(
 
     async def generate() -> AsyncGenerator[str, None]:
         try:
-            model = genai.GenerativeModel(
-                model_name=settings.LLM_MODEL,
-                system_instruction=SYSTEM_PROMPT,
-                tools=[{"function_declarations": TOOL_DEFINITIONS}],
-            )
+            chat_history = [
+                {
+                    "role": "user" if msg["role"] == "USER" else "assistant",
+                    "content": msg["content"],
+                }
+                for msg in history[:-1]
+            ]
 
-            # Build chat history
-            chat_history = []
-            for msg in history[:-1]:  # exclude the message we just added
-                role = "user" if msg["role"] == "USER" else "model"
-                chat_history.append({"role": role, "parts": [msg["content"]]})
+            async def _exec_tool(fn_name: str, fn_args: dict):
+                fn_args = dict(fn_args or {})
+                fn_args["user_id"] = current_user["_id"]
+                tool_fn = TOOL_FUNCTIONS.get(fn_name)
+                if not tool_fn:
+                    return {"error": f"Unknown tool: {fn_name}"}
+                return await tool_fn(**fn_args)
 
-            chat = model.start_chat(history=chat_history)
-
-            # Send message and handle function calling loop
-            response = chat.send_message(request.content)
             full_response = ""
-
-            # Process function calls
-            function_calls_count = 0
-            MAX_CALLS = 5
-            
-            while function_calls_count < MAX_CALLS:
-                has_func = False
-                if response.candidates and response.candidates[0].content.parts:
-                    part = response.candidates[0].content.parts[0]
-                    # In python protobuf, function_call.name is truthy if populated
-                    if hasattr(part, "function_call") and part.function_call and getattr(part.function_call, "name", ""):
-                        has_func = True
-                        fn_name = part.function_call.name
-                        fn_args = dict(part.function_call.args) if part.function_call.args else {}
-
-                        # Add user_id to tool calls
-                        fn_args["user_id"] = current_user["_id"]
-
-                        # Execute tool
-                        tool_fn = TOOL_FUNCTIONS.get(fn_name)
-                        if tool_fn:
-                            try:
-                                tool_result = await tool_fn(**fn_args)
-                            except Exception as e:
-                                tool_result = {"error": str(e)}
-                        else:
-                            tool_result = {"error": f"Unknown tool: {fn_name}"}
-
-                        # Send tool result back
-                        response = chat.send_message(
-                            genai.protos.Part(
-                                function_response=genai.protos.FunctionResponse(
-                                    name=fn_name,
-                                    response={"result": json.dumps(tool_result, default=str)[:3000]},
-                                )
-                            )
-                        )
-                        function_calls_count += 1
-                        
-                if not has_func:
-                    break
-
-            try:
-                full_response = response.text
-            except Exception:
-                # If response.text fails, fallback to extracting it manually
-                if response.candidates and response.candidates[0].content.parts:
-                    full_response = response.candidates[0].content.parts[0].text
-                else:
-                    full_response = ""
+            async for piece in stream_chat_with_tools(
+                system_prompt=SYSTEM_PROMPT,
+                history=chat_history,
+                user_message=request.content,
+                tool_definitions=TOOL_DEFINITIONS,
+                tool_executor=_exec_tool,
+                max_calls=5,
+            ):
+                full_response += piece
+                yield piece
 
             if not full_response:
                 full_response = "I processed your request successfully but have no further information."
-
-            # Stream the response text
-            chunk_size = 5
-            for i in range(0, len(full_response), chunk_size):
-                yield full_response[i:i+chunk_size]
+                yield full_response
 
             # Save assistant response
             await db.ai_messages.insert_one({
@@ -272,16 +224,9 @@ async def quick_chat(
     current_user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    """Quick one-off question without conversation history."""
+    """Quick one-off question without conversation history via unified LLM."""
     try:
-        model = genai.GenerativeModel(
-            model_name=settings.LLM_MODEL,
-            system_instruction=SYSTEM_PROMPT,
-            tools=[{"function_declarations": TOOL_DEFINITIONS}],
-        )
-
-        response = model.generate_content(q)
-        text = response.text if hasattr(response, "text") else "I could not process your request."
-        return {"response": text}
+        text = await generate_text(q, system_prompt=SYSTEM_PROMPT)
+        return {"response": text or "I could not process your request."}
     except Exception as e:
         return {"response": f"Error: {str(e)}", "error": True}

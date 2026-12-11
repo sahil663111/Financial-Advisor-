@@ -232,6 +232,13 @@ async def create_indexes():
     await db.twin_links.create_index([("user_id", 1), ("org_id", 1)], unique=True)
     await db.decision_proposals.create_index([("user_id", 1), ("org_id", 1), ("status", 1)])
 
+    # ── Merged Individual Modules (Budgets, Pots, Subscriptions, Net Worth, Simulations) ──
+    await db.ind_budgets.create_index([("user_id", 1), ("category", 1)], unique=True)
+    await db.savings_pots.create_index([("user_id", 1), ("created_at", -1)])
+    await db.ind_subscriptions.create_index([("user_id", 1), ("next_due_date", 1)])
+    await db.net_worth_items.create_index([("user_id", 1), ("item_type", 1)])
+    await db.simulation_scenarios.create_index([("user_id", 1), ("created_at", -1)])
+
     print("📑 MongoDB indexes created")
 
 

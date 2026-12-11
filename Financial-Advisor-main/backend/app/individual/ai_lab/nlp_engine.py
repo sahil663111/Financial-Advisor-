@@ -15,7 +15,9 @@ from typing import Any
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from app.ml.expense_classifier.classifier import RULES
+from app.ml.expense_classifier.classifier import ExpenseClassifier, RULES
+
+_BASE_CLASSIFIER = ExpenseClassifier()
 
 try:
     import spacy
@@ -139,41 +141,26 @@ def _extract_merchant(doc) -> str | None:
     return None
 
 
-def classify_with_tfidf(text: str) -> dict[str, Any]:
-    """Classify text using scikit-learn TF-IDF cosine similarity + keyword boost."""
-    query_vec = _VECTORIZER.transform([text])
-    sims = cosine_similarity(query_vec, _CORPUS_MATRIX)[0]
+def classify_with_tfidf(text: str, feedback_rows: list[dict] | None = None) -> dict[str, Any]:
+    """Classify text using the feedback-trained Logistic Regression + TF-IDF ExpenseClassifier."""
+    if feedback_rows:
+        clf = ExpenseClassifier()
+        clf.fit_with_feedback(feedback_rows)
+    else:
+        clf = _BASE_CLASSIFIER
 
-    # Blend TF-IDF score with exact keyword rule boost
-    scores = {cat: float(sims[i]) for i, cat in enumerate(_CATEGORIES)}
-    text_lower = text.lower()
-    for keywords, cat in RULES:
-        for kw in keywords:
-            if kw in text_lower and cat in scores:
-                scores[cat] = max(scores[cat], 0.65) + 0.25
-                break
-
-    total = sum(scores.values()) or 1.0
-    ranked = sorted(scores.items(), key=lambda x: -x[1])
-    top_cat, top_raw = ranked[0]
-
-    top3 = [
-        {"category": cat, "confidence": round(min(0.99, val / max(total, 1e-6)), 3)}
-        for cat, val in ranked[:3]
-    ]
-    confidence = round(min(0.98, max(0.35, top_raw)), 2) if top_raw > 0 else 0.40
-    if top_raw == 0:
-        top_cat = "OTHER"
-
+    ml_res = clf.classify(text)
+    alts = ml_res.get("top_alternatives") or []
     return {
-        "category": top_cat,
-        "confidence": confidence,
-        "top_predictions": top3,
-        "engine": "spacy + sklearn-tfidf-hybrid",
+        "category": ml_res["category"],
+        "confidence": ml_res["confidence"],
+        "top_predictions": alts,
+        "engine": f"nlp+{ml_res['model_version']} ({ml_res['source']})",
+        "needs_review": ml_res.get("needs_review", False),
     }
 
 
-def parse_financial_text(text: str) -> dict[str, Any]:
+def parse_financial_text(text: str, feedback_rows: list[dict] | None = None) -> dict[str, Any]:
     """
     Full NLP parse of a user utterance into intent, entities, category, and structured payload.
     """
@@ -203,7 +190,7 @@ def parse_financial_text(text: str) -> dict[str, Any]:
     else:
         intent = "FINANCIAL_QUERY"
 
-    classification = classify_with_tfidf(cleaned)
+    classification = classify_with_tfidf(cleaned, feedback_rows=feedback_rows)
     merchant = _extract_merchant(doc)
 
     # Highlighted entities for UI
@@ -243,4 +230,59 @@ def parse_financial_text(text: str) -> dict[str, Any]:
         "description": cleaned,
         "entities": entities,
         "nlp_engine": classification["engine"],
+    }
+
+
+_EVAL_BENCHMARK = [
+    ("Spent 450 rs on Swiggy dinner via UPI", 450.0, "FOOD", "LOG_EXPENSE", "UPI"),
+    ("Uber ride 320 to airport by card", 320.0, "TRAVEL", "LOG_EXPENSE", "CARD"),
+    ("Paid 2499 for Airtel WiFi broadband bill", 2499.0, "BILLS", "LOG_EXPENSE", "UPI"),
+    ("Received 1.2L salary from TechCorp", 120000.0, None, "LOG_INCOME", "UPI"),
+    ("Bought medicines at Apollo Pharmacy for 890", 890.0, "MEDICAL", "LOG_EXPENSE", "UPI"),
+    ("Monthly house rent 22000 via netbanking", 22000.0, "RENT", "LOG_EXPENSE", "NETBANKING"),
+    ("Invested 15k in Nifty 50 SIP", 15000.0, "INVESTMENT", "LOG_EXPENSE", "UPI"),
+    ("PVR cinema movie tickets 750 on card", 750.0, "ENTERTAINMENT", "LOG_EXPENSE", "CARD"),
+]
+
+
+def evaluate_nlp_pipeline(feedback_rows: list[dict] | None = None) -> dict[str, Any]:
+    """Run deterministic accuracy benchmark on the integrated NLP + ML classifier pipeline."""
+    correct_cat = 0
+    cat_total = 0
+    correct_amt = 0
+    correct_intent = 0
+    cases = []
+
+    for text, exp_amt, exp_cat, exp_intent, exp_pm in _EVAL_BENCHMARK:
+        out = parse_financial_text(text, feedback_rows=feedback_rows)
+        amt_ok = out["amount"] == exp_amt
+        int_ok = out["intent"] == exp_intent
+        if amt_ok:
+            correct_amt += 1
+        if int_ok:
+            correct_intent += 1
+        cat_ok = True
+        if exp_cat is not None:
+            cat_total += 1
+            cat_ok = out["category"] == exp_cat
+            if cat_ok:
+                correct_cat += 1
+        cases.append({
+            "text": text,
+            "predicted_category": out["category"],
+            "confidence": out["confidence"],
+            "amount_ok": amt_ok,
+            "intent_ok": int_ok,
+            "category_ok": cat_ok,
+        })
+
+    n = len(_EVAL_BENCHMARK)
+    return {
+        "benchmark_cases": n,
+        "amount_accuracy": round(correct_amt / n, 3),
+        "intent_accuracy": round(correct_intent / n, 3),
+        "category_accuracy": round(correct_cat / max(1, cat_total), 3),
+        "feedback_samples_loaded": len(feedback_rows or []),
+        "classifier_version": _BASE_CLASSIFIER.model_version,
+        "cases": cases,
     }

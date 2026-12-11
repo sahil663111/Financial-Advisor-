@@ -12,9 +12,9 @@ from pydantic import BaseModel, Field
 from app.auth.dependencies import get_current_user
 from app.database import get_db
 from app.individual.ai_lab.langgraph_advisor import run_langgraph_advisor
-from app.individual.ai_lab.nlp_engine import parse_financial_text
+from app.individual.ai_lab.nlp_engine import parse_financial_text, evaluate_nlp_pipeline
 from app.mcp_server import mcp as mcp_server
-from app.utils.exceptions import bad_request
+from app.utils.exceptions import bad_request, forbidden
 
 router = APIRouter(prefix="/ai-lab", tags=["Individual - AI, NLP, LangGraph & MCP Lab"])
 
@@ -25,7 +25,8 @@ class NLPParseRequest(BaseModel):
 
 class LangGraphRequest(BaseModel):
     query: str = Field(..., min_length=3, max_length=1000)
-    focus_mode: str = Field("AUTO", pattern="^(AUTO|CASHFLOW|PORTFOLIO|TAX_CREDIT|FULL)$")
+    focus_mode: str = Field("AUTO", pattern="^(AUTO|CASHFLOW|PORTFOLIO|TAX_CREDIT|BUSINESS|TWIN|FULL)$")
+    org_id: Optional[str] = None
 
 
 class MCPCallRequest(BaseModel):
@@ -41,9 +42,15 @@ class MCPResourceRequest(BaseModel):
 async def nlp_parse(
     body: NLPParseRequest,
     current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
 ):
-    """Parse natural language expense/income text using spaCy + scikit-learn TF-IDF."""
-    return parse_financial_text(body.text)
+    """Parse natural language expense/income text using spaCy/tokenization + feedback-trained ML classifier."""
+    feedback_rows = [
+        doc async for doc in db.expense_classifier_feedback.find(
+            {"user_id": current_user["_id"]}
+        ).sort("created_at", -1).limit(200)
+    ]
+    return parse_financial_text(body.text, feedback_rows=feedback_rows)
 
 
 @router.post("/nlp/commit")
@@ -53,7 +60,12 @@ async def nlp_parse_and_commit(
     db=Depends(get_db),
 ):
     """Parse natural language text and immediately persist it to Expenses or Income."""
-    parsed = parse_financial_text(body.text)
+    feedback_rows = [
+        doc async for doc in db.expense_classifier_feedback.find(
+            {"user_id": current_user["_id"]}
+        ).sort("created_at", -1).limit(200)
+    ]
+    parsed = parse_financial_text(body.text, feedback_rows=feedback_rows)
     if parsed["amount"] is None or parsed["amount"] <= 0:
         raise bad_request("Could not detect a valid ₹ amount in your sentence. Try e.g. 'Spent 450 on Swiggy via UPI'.")
 
@@ -106,12 +118,27 @@ async def run_langgraph(
     body: LangGraphRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Execute the LangChain + LangGraph multi-agent advisory pipeline."""
+    """Execute the LangChain + LangGraph multi-agent advisory pipeline (including Business CFO & Financial Twin)."""
     return await run_langgraph_advisor(
         user_id=current_user["_id"],
         query=body.query,
         focus_mode=body.focus_mode,
+        org_id=body.org_id,
     )
+
+
+@router.get("/eval")
+async def evaluate_ai_lab(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Run deterministic evaluation benchmark on NLP + feedback-trained classifier."""
+    feedback_rows = [
+        doc async for doc in db.expense_classifier_feedback.find(
+            {"user_id": current_user["_id"]}
+        ).sort("created_at", -1).limit(200)
+    ]
+    return evaluate_nlp_pipeline(feedback_rows=feedback_rows)
 
 
 @router.get("/mcp/manifest")
@@ -161,9 +188,12 @@ async def call_mcp_tool(
     body: MCPCallRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Execute a tool directly on the MCPServer instance."""
+    """Execute a tool directly on the MCPServer instance (enforces caller identity)."""
     args = dict(body.arguments or {})
-    if "user_email" not in args and body.name != "parse_financial_nlp_command":
+    if body.name != "parse_financial_nlp_command":
+        supplied_email = args.get("user_email")
+        if supplied_email and str(supplied_email).strip().lower() != current_user["email"].strip().lower():
+            raise forbidden()
         args["user_email"] = current_user["email"]
 
     result = await mcp_server.call_tool(body.name, args)

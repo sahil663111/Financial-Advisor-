@@ -1,21 +1,18 @@
 import json
 import asyncio
 from datetime import datetime
-import google.generativeai as genai
 
-from app.config import settings
 from app.business.ai.tools import TOOL_FUNCTIONS
+from app.utils.llm import generate_text, strip_json_fences
 
-# Configure Gemini
-genai.configure(api_key=settings.LLM_API_KEY)
 
 async def generate_and_save_executive_summary(org_id: str, db):
     """
-    Generate a high-level executive summary using the LLM analyzing current data.
+    Generate a high-level executive summary using the unified LLM abstraction.
     """
     summary_data = await TOOL_FUNCTIONS["get_financial_summary"](org_id)
     ratios = await TOOL_FUNCTIONS["get_financial_ratios"](org_id)
-    
+
     prompt = (
         f"Generate a daily/weekly executive summary based on this data:\n"
         f"Summary: {summary_data}\n"
@@ -24,79 +21,56 @@ async def generate_and_save_executive_summary(org_id: str, db):
         "'insights' (list of strings), 'risks' (list of strings), 'recommended_actions' (list of strings). "
         "Do not include markdown blocks like ```json."
     )
-    
+
     has_error = False
-    model = genai.GenerativeModel(model_name=settings.LLM_MODEL)
     try:
-        # Use async method to prevent blocking the event loop
-        response = await model.generate_content_async(prompt)
-        raw_text = response.text.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(raw_text)
-    except Exception as e:
-        print(f"AI Summary generation error: {e}. Falling back to OpenRouter...")
-        try:
-            import httpx
-            async with httpx.AsyncClient() as client:
-                # Using a free model available on OpenRouter
-                resp = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.OPENROUTER_API_KEY}"},
-                    json={
-                        "model": settings.OPENROUTER_MODEL,
-                        "messages": [{"role": "user", "content": prompt}]
-                    },
-                    timeout=30.0
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                raw_text = data["choices"][0]["message"]["content"]
-                raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-                parsed = json.loads(raw_text)
-        except Exception as fallback_e:
-            has_error = True
-            print(f"OpenRouter Fallback Error: {fallback_e}")
-            
-            # Final Fallback: Realistic Synthetic AI Summary
-            rev = summary_data.get("total_revenue_inr", 0)
-            exp = summary_data.get("total_expenses_inr", 0)
-            profit = summary_data.get("net_profit_inr", 0)
-            cash = summary_data.get("current_cash_balance_inr", 0)
-            
-            margin = (profit / rev * 100) if rev > 0 else 0
-            
-            insights = [
-                f"Financial performance indicates stable top-line generation with total revenue at ₹{rev:,.0f} against operating expenses of ₹{exp:,.0f}.",
-                f"The business is currently maintaining a cash balance of ₹{cash:,.0f}, providing a foundational liquidity buffer for ongoing operations."
-            ]
-            
-            risks = []
-            actions = []
-            
-            if profit > 0:
-                insights.append(f"Operational efficiency is positive, yielding a net profit of ₹{profit:,.0f} (approx. {margin:.1f}% margin).")
-                risks.append("Unplanned capital expenditures or sudden market shifts could put pressure on current operating margins.")
-                actions.append("Reinvest a portion of the net margin into strategic growth initiatives while maintaining conservative cash reserves.")
-                actions.append("Optimize existing vendor contracts to further improve the net profit margin over the next operating quarter.")
-            else:
-                insights.append(f"Current operating cycle shows a net deficit of ₹{abs(profit):,.0f}, requiring strategic realignment.")
-                risks.append("Sustained cash burn at the current rate poses a significant risk to the company's long-term financial runway.")
-                risks.append("Over-reliance on existing cash reserves without corresponding revenue scaling.")
-                actions.append("Conduct an immediate audit of variable expenses to identify and eliminate non-essential outflows.")
-                actions.append("Focus on high-ROI revenue channels to accelerate cash inflows and offset the current deficit.")
-                
-            runway = summary_data.get("cash_runway_months")
-            runway_val = runway if runway is not None else 1
-            if cash < (exp / max(1, runway_val)):
-                risks.append("Near-term liquidity constraints detected: cash reserves are low relative to projected monthly obligations.")
-                actions.append("Aggressively accelerate accounts receivable collections and negotiate extended payment terms with key suppliers.")
-            else:
-                insights.append("Estimated cash runway provides sufficient operational flexibility for the immediate future.")
-                
-            parsed = {
-                "insights": insights,
-                "risks": risks,
-                "recommended_actions": actions
-            }
+        raw_text = await generate_text(prompt)
+        parsed = json.loads(strip_json_fences(raw_text))
+    except Exception as fallback_e:
+        has_error = True
+        print(f"Unified LLM Summary Fallback Error: {fallback_e}")
+
+        # Final Fallback: Realistic Synthetic AI Summary
+        rev = summary_data.get("total_revenue_inr", 0)
+        exp = summary_data.get("total_expenses_inr", 0)
+        profit = summary_data.get("net_profit_inr", 0)
+        cash = summary_data.get("current_cash_balance_inr", 0)
+
+        margin = (profit / rev * 100) if rev > 0 else 0
+
+        insights = [
+            f"Financial performance indicates stable top-line generation with total revenue at ₹{rev:,.0f} against operating expenses of ₹{exp:,.0f}.",
+            f"The business is currently maintaining a cash balance of ₹{cash:,.0f}, providing a foundational liquidity buffer for ongoing operations."
+        ]
+
+        risks = []
+        actions = []
+
+        if profit > 0:
+            insights.append(f"Operational efficiency is positive, yielding a net profit of ₹{profit:,.0f} (approx. {margin:.1f}% margin).")
+            risks.append("Unplanned capital expenditures or sudden market shifts could put pressure on current operating margins.")
+            actions.append("Reinvest a portion of the net margin into strategic growth initiatives while maintaining conservative cash reserves.")
+            actions.append("Optimize existing vendor contracts to further improve the net profit margin over the next operating quarter.")
+        else:
+            insights.append(f"Current operating cycle shows a net deficit of ₹{abs(profit):,.0f}, requiring strategic realignment.")
+            risks.append("Sustained cash burn at the current rate poses a significant risk to the company's long-term financial runway.")
+            risks.append("Over-reliance on existing cash reserves without corresponding revenue scaling.")
+            actions.append("Conduct an immediate audit of variable expenses to identify and eliminate non-essential outflows.")
+            actions.append("Focus on high-ROI revenue channels to accelerate cash inflows and offset the current deficit.")
+
+        runway = summary_data.get("cash_runway_months")
+        runway_val = runway if runway is not None else 1
+        if cash < (exp / max(1, runway_val)):
+            risks.append("Near-term liquidity constraints detected: cash reserves are low relative to projected monthly obligations.")
+            actions.append("Aggressively accelerate accounts receivable collections and negotiate extended payment terms with key suppliers.")
+        else:
+            insights.append("Estimated cash runway provides sufficient operational flexibility for the immediate future.")
+
+        parsed = {
+            "insights": insights,
+            "risks": risks,
+            "recommended_actions": actions
+        }
 
     doc = {
         "org_id": org_id,

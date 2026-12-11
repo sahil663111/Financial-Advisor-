@@ -288,8 +288,9 @@ export const aiLab = {
         confidence?: number;
       };
     }>('/individual/ai-lab/nlp/commit', { method: 'POST', body: JSON.stringify({ text }) }),
-  runLangGraph: (query: string, focus_mode = 'AUTO') =>
-    request<any>('/individual/ai-lab/langgraph/run', { method: 'POST', body: JSON.stringify({ query, focus_mode }) }),
+  runLangGraph: (query: string, focus_mode = 'AUTO', org_id?: string) =>
+    request<any>('/individual/ai-lab/langgraph/run', { method: 'POST', body: JSON.stringify({ query, focus_mode, org_id }) }),
+  evalNlp: () => request<any>('/individual/ai-lab/eval'),
   mcpManifest: () => request<any>('/individual/ai-lab/mcp/manifest'),
   mcpCall: (name: string, argumentsObj: Record<string, any> = {}) =>
     request<any>('/individual/ai-lab/mcp/call', { method: 'POST', body: JSON.stringify({ name, arguments: argumentsObj }) }),
@@ -970,6 +971,9 @@ export const businessML = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+
+  getMonitoring: (orgId: string) =>
+    request<any>(`/business/organizations/${orgId}/ml/monitoring`),
 };
 
 // ─── Personal-Business Financial Twin ─────────────────────────────────────────

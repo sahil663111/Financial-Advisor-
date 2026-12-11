@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from app.auth.dependencies import get_current_user
 from app.database import get_db
 from app.individual.ai.tools.financial_tools import get_financial_summary
+from app.individual.recommendations.planner import compute_age_from_dob
 from app.individual.simulations.engine import run_monte_carlo_simulation
 from app.utils.exceptions import bad_request, not_found
 
@@ -48,7 +49,9 @@ class SaveScenarioRequest(BaseModel):
 
 async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
     summary = await get_financial_summary(user_id)
-    profile = await db.financial_profiles.find_one({"user_id": user_id}) or {}
+    profile = await db.profiles.find_one({"user_id": user_id}) or {}
+    ret_plan = await db.retirement_plans.find_one({"user_id": user_id}) or {}
+    legacy_profile = await db.financial_profiles.find_one({"user_id": user_id}) or {}
 
     # Combine investment portfolio + liquid net worth assets if available
     liquid_assets = 0.0
@@ -56,8 +59,18 @@ async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
         if item.get("is_liquid", True):
             liquid_assets += float(item.get("amount", 0.0))
 
-    monthly_inc = float(summary.get("monthly_income_inr") or profile.get("monthly_income") or 120_000.0)
-    monthly_exp = float(summary.get("monthly_expenses_inr") or profile.get("monthly_expenses") or 55_000.0)
+    monthly_inc = float(
+        summary.get("monthly_income_inr")
+        or ret_plan.get("current_monthly_income")
+        or legacy_profile.get("monthly_income")
+        or 120_000.0
+    )
+    monthly_exp = float(
+        summary.get("monthly_expenses_inr")
+        or ret_plan.get("current_monthly_expenses")
+        or legacy_profile.get("monthly_expenses")
+        or 55_000.0
+    )
     if monthly_exp < 5_000:
         monthly_exp = max(25_000.0, monthly_inc * 0.45)
 
@@ -68,11 +81,12 @@ async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
 
     monthly_sip = round(max(10_000.0, max(0.0, monthly_inc - monthly_exp) * 0.75), 0)
 
-    age = int(profile.get("age") or 32)
-    retirement_age = int(profile.get("retirement_age") or max(age + 15, 55))
+    dob_age = compute_age_from_dob(profile.get("date_of_birth"))
+    age = int(ret_plan.get("current_age") or dob_age or legacy_profile.get("age") or 32)
+    retirement_age = int(ret_plan.get("retirement_age") or legacy_profile.get("retirement_age") or max(age + 15, 55))
     if retirement_age <= age:
         retirement_age = min(80, age + 10)
-    risk_pref = str(profile.get("risk_preference") or "MODERATE").upper()
+    risk_pref = str(profile.get("risk_profile") or legacy_profile.get("risk_preference") or "MODERATE").upper()
     if risk_pref not in ("CONSERVATIVE", "MODERATE", "AGGRESSIVE"):
         risk_pref = "MODERATE"
 

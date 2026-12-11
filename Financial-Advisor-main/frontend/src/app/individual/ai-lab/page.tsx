@@ -9,7 +9,7 @@ import {
   personalizedPlan as planApi,
 } from '@/lib/api';
 import { formatINR } from '@/lib/utils';
-import Wealth3DScene, { Wealth3DItem } from '@/components/Wealth3DScene';
+import Wealth3DScene, { Glide3DPoint, Wealth3DItem } from '@/components/Wealth3DScene';
 import {
   Boxes, Cpu, GitBranch, Sparkles, Terminal, Play, CheckCircle2,
   RotateCw, Copy, Check, Send, Loader2, ArrowRight
@@ -23,38 +23,132 @@ const NLP_EXAMPLES = [
 ];
 
 const GRAPH_PROMPTS = [
-  'Run a full audit of my cashflow, age-based risk allocation, and credit health',
-  'Am I overspending on any budgets or subscriptions?',
-  'Is my investment portfolio aligned with my age?',
+  'Run a full audit of my cashflow, age-based risk allocation, business CFO metrics, and Financial Twin',
+  'Can I safely withdraw ₹50,000/month from my business without risking payroll or personal goals?',
+  'Check my business cashflow forecast, invoice delays, and stress-test runway',
+];
+
+type LabTab = '3d' | 'langgraph' | 'nlp' | 'mcp';
+
+interface NetWorthAssetItem {
+  label: string;
+  category: string;
+  amount: number;
+}
+
+interface NetWorthLiabilityItem {
+  name: string;
+  category: string;
+  amount: number;
+}
+
+interface NetWorthData {
+  summary: { net_worth: number };
+  asset_breakdown?: NetWorthAssetItem[];
+  liabilities?: NetWorthLiabilityItem[];
+}
+
+interface AgePlanData {
+  age?: number;
+  risk_appetite_score?: number;
+  glide_path_curve?: Glide3DPoint[];
+  profile?: { age: number };
+  glide_path?: Glide3DPoint[];
+}
+
+interface ExecutionTraceStep {
+  node: string;
+  duration_ms: number;
+  summary: string;
+}
+
+interface LangGraphResult {
+  total_duration_ms: number;
+  route: string;
+  llm_model_used: string;
+  execution_trace: ExecutionTraceStep[];
+  final_advice: string;
+}
+
+interface NlpPrediction {
+  category: string;
+  confidence: number;
+}
+
+interface NlpParsedResult {
+  intent?: string;
+  amount: number | null;
+  category: string;
+  confidence?: number;
+  payment_method?: string;
+  merchant?: string;
+  date_label?: string;
+  tokens?: string[];
+  top_predictions?: NlpPrediction[];
+  nlp_engine?: string;
+}
+
+interface NlpCommitResponse {
+  parsed: NlpParsedResult;
+  saved_to: string;
+  record_id?: string;
+}
+
+interface McpToolDef {
+  name: string;
+  description?: string;
+}
+
+interface McpResourceDef {
+  uri: string;
+}
+
+interface McpManifest {
+  server_name?: string;
+  tools?: McpToolDef[];
+  resources?: McpResourceDef[];
+  client_config?: Record<string, unknown>;
+}
+
+interface McpOutput {
+  parsed?: unknown;
+  [key: string]: unknown;
+}
+
+const LAB_TABS: Array<{ id: LabTab; label: string; icon: typeof Boxes }> = [
+  { id: '3d',        label: '3D Wealth Universe (Three.js)',   icon: Boxes },
+  { id: 'langgraph', label: 'LangGraph Multi-Agent',           icon: GitBranch },
+  { id: 'nlp',       label: 'Smart NLP Logger (spaCy)',        icon: Sparkles },
+  { id: 'mcp',       label: 'MCP Server Explorer',             icon: Terminal },
 ];
 
 export default function AILabPage() {
-  const [tab, setTab] = useState<'3d' | 'langgraph' | 'nlp' | 'mcp'>('3d');
+  const [tab, setTab] = useState<LabTab>('3d');
 
   // ── 3D Scene State ────────────────────────────────────────────────────────
   const [sceneMode, setSceneMode] = useState<'wealth' | 'glide_path'>('wealth');
   const [autoRotate, setAutoRotate] = useState(true);
-  const [netWorth, setNetWorth] = useState<any>(null);
-  const [agePlan, setAgePlan] = useState<any>(null);
+  const [netWorth, setNetWorth] = useState<NetWorthData | null>(null);
+  const [agePlan, setAgePlan] = useState<AgePlanData | null>(null);
   const [loading3D, setLoading3D] = useState(true);
 
   // ── LangGraph State ───────────────────────────────────────────────────────
   const [graphQuery, setGraphQuery] = useState(GRAPH_PROMPTS[0]);
   const [focusMode, setFocusMode] = useState('AUTO');
   const [graphRunning, setGraphRunning] = useState(false);
-  const [graphResult, setGraphResult] = useState<any>(null);
+  const [graphResult, setGraphResult] = useState<LangGraphResult | null>(null);
 
   // ── NLP State ─────────────────────────────────────────────────────────────
   const [nlpText, setNlpText] = useState(NLP_EXAMPLES[0]);
-  const [nlpParsed, setNlpParsed] = useState<any>(null);
+  const [nlpParsed, setNlpParsed] = useState<NlpParsedResult | null>(null);
   const [nlpSavedMsg, setNlpSavedMsg] = useState('');
   const [nlpLoading, setNlpLoading] = useState(false);
 
   // ── MCP State ─────────────────────────────────────────────────────────────
-  const [mcpManifest, setMcpManifest] = useState<any>(null);
+  const [mcpManifest, setMcpManifest] = useState<McpManifest | null>(null);
   const [selectedTool, setSelectedTool] = useState<string>('');
   const [toolArgsText, setToolArgsText] = useState<string>('{}');
-  const [mcpOutput, setMcpOutput] = useState<any>(null);
+  const [mcpOutput, setMcpOutput] = useState<McpOutput | null>(null);
   const [mcpRunning, setMcpRunning] = useState(false);
   const [copiedCfg, setCopiedCfg] = useState(false);
 
@@ -63,12 +157,13 @@ export default function AILabPage() {
       netWorthApi.get(0).catch(() => null),
       planApi.get().catch(() => null),
       labApi.mcpManifest().catch(() => null),
-    ]).then(([nw, ap, mf]: any[]) => {
-      setNetWorth(nw);
-      setAgePlan(ap);
-      setMcpManifest(mf);
-      if (mf?.tools?.length) {
-        setSelectedTool(mf.tools[0].name);
+    ]).then(([nw, ap, mf]) => {
+      setNetWorth((nw as NetWorthData | null) ?? null);
+      setAgePlan((ap as AgePlanData | null) ?? null);
+      const manifest = (mf as McpManifest | null) ?? null;
+      setMcpManifest(manifest);
+      if (manifest?.tools?.length) {
+        setSelectedTool(manifest.tools[0].name);
       }
       setLoading3D(false);
     });
@@ -78,7 +173,7 @@ export default function AILabPage() {
     if (!netWorth) return [];
     const list: Wealth3DItem[] = [];
     const palette = ['#6366f1', '#10b981', '#06b6d4', '#f59e0b', '#8b5cf6'];
-    (netWorth.asset_breakdown || []).forEach((a: any, idx: number) => {
+    (netWorth.asset_breakdown || []).forEach((a: NetWorthAssetItem, idx: number) => {
       list.push({
         name: a.label,
         category: a.category,
@@ -87,7 +182,7 @@ export default function AILabPage() {
         color: palette[idx % palette.length],
       });
     });
-    (netWorth.liabilities || []).forEach((l: any) => {
+    (netWorth.liabilities || []).forEach((l: NetWorthLiabilityItem) => {
       list.push({
         name: l.name,
         category: l.category,
@@ -103,7 +198,7 @@ export default function AILabPage() {
     if (!graphQuery.trim() || graphRunning) return;
     setGraphRunning(true);
     try {
-      const res = await labApi.runLangGraph(graphQuery, focusMode);
+      const res = (await labApi.runLangGraph(graphQuery, focusMode)) as LangGraphResult;
       setGraphResult(res);
     } finally {
       setGraphRunning(false);
@@ -115,7 +210,7 @@ export default function AILabPage() {
     setNlpLoading(true);
     setNlpSavedMsg('');
     try {
-      const res = await labApi.nlpParse(nlpText);
+      const res = (await labApi.nlpParse(nlpText)) as NlpParsedResult;
       setNlpParsed(res);
     } finally {
       setNlpLoading(false);
@@ -127,11 +222,12 @@ export default function AILabPage() {
     setNlpLoading(true);
     setNlpSavedMsg('');
     try {
-      const res: any = await labApi.nlpCommit(nlpText);
+      const res = (await labApi.nlpCommit(nlpText)) as NlpCommitResponse;
       setNlpParsed(res.parsed);
       setNlpSavedMsg(`Saved ₹${res.parsed.amount} to ${res.saved_to.toUpperCase()} (${res.parsed.category})`);
-    } catch (e: any) {
-      setNlpSavedMsg(`Error: ${e.message || 'Could not save'}`);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Could not save';
+      setNlpSavedMsg(`Error: ${msg}`);
     } finally {
       setNlpLoading(false);
     }
@@ -141,11 +237,11 @@ export default function AILabPage() {
     if (!selectedTool) return;
     setMcpRunning(true);
     try {
-      let args = {};
+      let args: Record<string, unknown> = {};
       try {
-        args = JSON.parse(toolArgsText || '{}');
+        args = JSON.parse(toolArgsText || '{}') as Record<string, unknown>;
       } catch {}
-      const res = await labApi.mcpCall(selectedTool, args);
+      const res = (await labApi.mcpCall(selectedTool, args)) as McpOutput;
       setMcpOutput(res);
     } finally {
       setMcpRunning(false);
@@ -155,7 +251,7 @@ export default function AILabPage() {
   const handleReadResource = async (uri: string) => {
     setMcpRunning(true);
     try {
-      const res = await labApi.mcpReadResource(uri);
+      const res = (await labApi.mcpReadResource(uri)) as McpOutput;
       setMcpOutput(res);
     } finally {
       setMcpRunning(false);
@@ -186,17 +282,12 @@ export default function AILabPage() {
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2">
-        {[
-          { id: '3d',        label: '3D Wealth Universe (Three.js)',   icon: Boxes },
-          { id: 'langgraph', label: 'LangGraph Multi-Agent',           icon: GitBranch },
-          { id: 'nlp',       label: 'Smart NLP Logger (spaCy)',        icon: Sparkles },
-          { id: 'mcp',       label: 'MCP Server Explorer',             icon: Terminal },
-        ].map((t) => {
+        {LAB_TABS.map((t) => {
           const Icon = t.icon;
           return (
             <button
               key={t.id}
-              onClick={() => setTab(t.id as any)}
+              onClick={() => setTab(t.id)}
               className={tab === t.id ? 'btn-primary py-2 px-4' : 'btn-secondary py-2 px-4'}
             >
               <Icon size={15} /> {t.label}
@@ -294,6 +385,8 @@ export default function AILabPage() {
                 <option value="CASHFLOW">Route: Cashflow &amp; Budgets</option>
                 <option value="PORTFOLIO">Route: Portfolio &amp; Age</option>
                 <option value="TAX_CREDIT">Route: Credit &amp; Health</option>
+                <option value="BUSINESS">Route: Business CFO &amp; ML</option>
+                <option value="TWIN">Route: Personal–Business Twin</option>
               </select>
             </div>
 
@@ -337,7 +430,7 @@ export default function AILabPage() {
                 </p>
 
                 <div className="space-y-2 pt-1">
-                  {graphResult.execution_trace.map((step: any, i: number) => (
+                  {graphResult.execution_trace.map((step: ExecutionTraceStep, i: number) => (
                     <div key={i} className="p-3 rounded-xl bg-slate-800/60 border border-emerald-500/30 space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-mono font-semibold text-emerald-400 flex items-center gap-1.5">
@@ -411,18 +504,18 @@ export default function AILabPage() {
               <div className="p-4 rounded-xl bg-slate-800/50 border border-slate-700/70 space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Extracted Entities &amp; Intent</p>
                 <div className="grid grid-cols-2 gap-3 text-xs">
-                  <div><span className="text-slate-500">Intent:</span> <strong className="text-indigo-400">{nlpParsed.intent}</strong></div>
+                  <div><span className="text-slate-500">Intent:</span> <strong className="text-indigo-400">{nlpParsed.intent || 'EXPENSE'}</strong></div>
                   <div><span className="text-slate-500">Amount:</span> <strong className="text-white">{nlpParsed.amount ? formatINR(nlpParsed.amount) : 'None'}</strong></div>
-                  <div><span className="text-slate-500">Category:</span> <strong className="text-emerald-400">{nlpParsed.category} ({Math.round(nlpParsed.confidence * 100)}%)</strong></div>
-                  <div><span className="text-slate-500">Payment:</span> <strong className="text-white">{nlpParsed.payment_method}</strong></div>
-                  <div><span className="text-slate-500">Merchant:</span> <strong className="text-white">{nlpParsed.merchant}</strong></div>
-                  <div><span className="text-slate-500">Date:</span> <strong className="text-white">{nlpParsed.date_label}</strong></div>
+                  <div><span className="text-slate-500">Category:</span> <strong className="text-emerald-400">{nlpParsed.category} ({Math.round((nlpParsed.confidence ?? 0) * 100)}%)</strong></div>
+                  <div><span className="text-slate-500">Payment:</span> <strong className="text-white">{nlpParsed.payment_method || 'UPI'}</strong></div>
+                  <div><span className="text-slate-500">Merchant:</span> <strong className="text-white">{nlpParsed.merchant || 'General'}</strong></div>
+                  <div><span className="text-slate-500">Date:</span> <strong className="text-white">{nlpParsed.date_label || 'Today'}</strong></div>
                 </div>
 
                 <div>
-                  <p className="text-[11px] text-slate-500 mb-1.5">spaCy Tokens ({nlpParsed.tokens.length})</p>
+                  <p className="text-[11px] text-slate-500 mb-1.5">spaCy Tokens ({(nlpParsed.tokens || []).length})</p>
                   <div className="flex flex-wrap gap-1.5">
-                    {nlpParsed.tokens.map((tok: string, i: number) => (
+                    {(nlpParsed.tokens || []).map((tok: string, i: number) => (
                       <span key={i} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-300">
                         {tok}
                       </span>
@@ -434,7 +527,7 @@ export default function AILabPage() {
               <div className="p-4 rounded-xl bg-slate-800/50 border border-slate-700/70 space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">TF-IDF Top-3 Category Probabilities</p>
                 <div className="space-y-2.5">
-                  {nlpParsed.top_predictions.map((pred: any) => (
+                  {(nlpParsed.top_predictions || []).map((pred: NlpPrediction) => (
                     <div key={pred.category} className="space-y-1">
                       <div className="flex justify-between text-xs">
                         <span className="text-slate-200 font-medium">{pred.category}</span>
@@ -481,12 +574,12 @@ export default function AILabPage() {
                   }
                 }}
               >
-                {(mcpManifest?.tools || []).map((t: any) => (
+                {(mcpManifest?.tools || []).map((t: McpToolDef) => (
                   <option key={t.name} value={t.name}>{t.name}</option>
                 ))}
               </select>
               <p className="text-xs text-slate-400 mt-1.5">
-                {mcpManifest?.tools?.find((t: any) => t.name === selectedTool)?.description}
+                {mcpManifest?.tools?.find((t: McpToolDef) => t.name === selectedTool)?.description}
               </p>
             </div>
 
@@ -509,7 +602,7 @@ export default function AILabPage() {
             <div className="pt-2 border-t border-slate-800 space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Registered MCP Resources</p>
               <div className="flex flex-wrap gap-2">
-                {(mcpManifest?.resources || []).map((r: any) => (
+                {(mcpManifest?.resources || []).map((r: McpResourceDef) => (
                   <button
                     key={r.uri}
                     onClick={() => handleReadResource(r.uri)}

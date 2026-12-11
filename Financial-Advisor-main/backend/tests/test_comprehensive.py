@@ -602,3 +602,75 @@ class TestComprehensiveSuite(unittest.IsolatedAsyncioTestCase):
             headers=headers,
         )
         self.assertEqual(mcp_call.status_code, 200, mcp_call.text)
+
+        # 5. MCP Cross-User Authorization Regression Check (Critical)
+        victim = self._register_and_login("victim_mcp@example.com", name="Victim")
+        cross_mcp = self.client.post(
+            "/api/v1/individual/ai-lab/mcp/call",
+            json={
+                "name": "get_individual_financial_summary",
+                "arguments": {"user_email": "victim_mcp@example.com"},
+            },
+            headers=headers,
+        )
+        self.assertEqual(cross_mcp.status_code, 403)
+        own_mcp = self.client.post(
+            "/api/v1/individual/ai-lab/mcp/call",
+            json={"name": "get_individual_financial_summary", "arguments": {}},
+            headers=headers,
+        )
+        self.assertEqual(own_mcp.status_code, 200, own_mcp.text)
+
+        # 6. NLP + Feedback-Driven Classifier Integration + Eval Endpoint
+        fb_res = self.client.post(
+            "/api/v1/individual/expenses/classify/feedback",
+            json={"text": "CloudNine Studio", "corrected_category": "BILLS"},
+            headers=headers,
+        )
+        self.assertEqual(fb_res.status_code, 200, fb_res.text)
+        nlp_fb = self.client.post(
+            "/api/v1/individual/ai-lab/nlp/parse",
+            json={"text": "Spent 1800 on CloudNine Studio via UPI"},
+            headers=headers,
+        )
+        self.assertEqual(nlp_fb.status_code, 200, nlp_fb.text)
+        self.assertEqual(nlp_fb.json()["category"], "BILLS")
+
+        eval_res = self.client.get("/api/v1/individual/ai-lab/eval", headers=headers)
+        self.assertEqual(eval_res.status_code, 200, eval_res.text)
+        self.assertEqual(eval_res.json()["amount_accuracy"], 1.0)
+        self.assertGreaterEqual(eval_res.json()["category_accuracy"], 0.85)
+
+        # 7. Simulation Profile Hydration from db.profiles / db.retirement_plans
+        await self.db.retirement_plans.insert_one({
+            "user_id": user["user"]["id"],
+            "current_age": 37,
+            "retirement_age": 58,
+            "current_monthly_income": 150000.0,
+            "current_monthly_expenses": 60000.0,
+        })
+        base_sim = self.client.get("/api/v1/individual/simulations/baseline", headers=headers)
+        self.assertEqual(base_sim.status_code, 200, base_sim.text)
+        self.assertEqual(base_sim.json()["baseline_params"]["current_age"], 37)
+        self.assertEqual(base_sim.json()["baseline_params"]["retirement_age"], 58)
+
+        # 8. LangGraph Business CFO + Financial Twin Integration + ML Monitoring
+        org_id = self._create_org(user["access_token"], "Merged Graph Studio")
+        self.client.post("/api/v1/twin/links", json={"org_id": org_id}, headers=headers)
+        lg_full = self.client.post(
+            "/api/v1/individual/ai-lab/langgraph/run",
+            json={"query": "Can I withdraw 50000 from my business?", "focus_mode": "FULL", "org_id": org_id},
+            headers=headers,
+        )
+        self.assertEqual(lg_full.status_code, 200, lg_full.text)
+        lg_data = lg_full.json()
+        self.assertTrue(lg_data["specialist_reports"]["business_cfo"]["available"])
+        self.assertTrue(lg_data["specialist_reports"]["financial_twin"]["available"])
+        self.assertIn("verdict", lg_data["specialist_reports"]["financial_twin"])
+
+        mon_res = self.client.get(
+            f"/api/v1/business/organizations/{org_id}/ml/monitoring",
+            headers=headers,
+        )
+        self.assertEqual(mon_res.status_code, 200, mon_res.text)
+        self.assertIn("invoice_delay_model", mon_res.json())

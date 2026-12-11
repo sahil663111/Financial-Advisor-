@@ -4,16 +4,18 @@ LangChain + LangGraph Multi-Agent Financial Advisory Graph.
 Architecture:
   START
     -> router_node (NLP + Intent classification -> chooses specialist path)
-    -> [cashflow_budget_agent | portfolio_age_agent | tax_credit_agent]
-    -> synthesizer_node (LangChain ChatOpenAI / Gemini executive synthesis)
+    -> [cashflow_budget_agent | portfolio_age_agent | tax_credit_agent | business_cfo_agent | financial_twin_agent]
+    -> synthesizer_node (Unified LLM / deterministic executive synthesis)
     -> END
 
-Returns the final personalized advice AND the full node-by-node execution trace
-so the UI can visualize the LangGraph state transitions live.
+Connects Individual Finance, Business CFO ML (forecasting, invoice payment-delay,
+credit risk, stress testing), and Personal-Business Financial Twin intelligence
+into a single orchestrated graph with node-by-node execution tracing.
 """
-from datetime import datetime
 import time
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Optional, TypedDict
+
+from bson import ObjectId
 
 try:
     from langchain_core.messages import HumanMessage, SystemMessage
@@ -26,6 +28,7 @@ except Exception:
     END = START = StateGraph = None
 
 from app.config import settings
+from app.database import get_db
 from app.individual.ai.tools.financial_tools import (
     get_budgets_and_pots_summary,
     get_credit_profile,
@@ -37,18 +40,29 @@ from app.individual.ai.tools.financial_tools import (
     get_subscriptions_summary,
 )
 from app.individual.ai_lab.nlp_engine import parse_financial_text
-from app.utils.llm import is_gemini_provider, strip_think_tags
+from app.business.ai.tools import tool_get_financial_summary
+from app.business.ml.forecasting_service import generate_cashflow_forecast
+from app.business.ml.invoice_delay_service import predict_open_invoices
+from app.business.ml.credit_risk_service import calculate_credit_risk
+from app.business.ml.stress_service import run_business_stress_test
+from app.business.ml.schemas import StressTestRequest
+from app.twin.service import simulate_financial_twin
+from app.twin.schemas import TwinSimulateRequest
+from app.utils.llm import generate_text, is_gemini_provider, strip_think_tags
 
 
 class AdvisorState(TypedDict):
     user_id: str
+    org_id: Optional[str]
     query: str
-    focus_mode: str  # AUTO | CASHFLOW | PORTFOLIO | TAX_CREDIT | FULL
+    focus_mode: str  # AUTO | CASHFLOW | PORTFOLIO | TAX_CREDIT | BUSINESS | TWIN | FULL
     nlp_analysis: dict[str, Any]
     route: str
     cashflow_report: dict[str, Any]
     portfolio_report: dict[str, Any]
     tax_credit_report: dict[str, Any]
+    business_report: dict[str, Any]
+    twin_report: dict[str, Any]
     final_advice: str
     llm_model_used: str
     execution_trace: list[dict[str, Any]]
@@ -65,6 +79,18 @@ def _record_step(state: AdvisorState, node: str, status: str, t0: float, summary
     return trace
 
 
+async def _resolve_user_org_id(user_id: str, requested_org_id: Optional[str]) -> Optional[str]:
+    db = get_db()
+    if db is None:
+        return None
+    if requested_org_id and ObjectId.is_valid(requested_org_id):
+        member = await db.org_members.find_one({"org_id": requested_org_id, "user_id": user_id})
+        if member:
+            return requested_org_id
+    member = await db.org_members.find_one({"user_id": user_id})
+    return str(member["org_id"]) if member else None
+
+
 async def router_node(state: AdvisorState) -> dict[str, Any]:
     t0 = time.perf_counter()
     query = state["query"]
@@ -72,8 +98,12 @@ async def router_node(state: AdvisorState) -> dict[str, Any]:
     nlp_info = parse_financial_text(query)
 
     q_lower = query.lower()
-    if focus in ("CASHFLOW", "PORTFOLIO", "TAX_CREDIT", "FULL"):
+    if focus in ("CASHFLOW", "PORTFOLIO", "TAX_CREDIT", "BUSINESS", "TWIN", "FULL"):
         route = focus
+    elif any(k in q_lower for k in ("withdraw", "owner draw", "twin", "hire", "payroll and goal", "both")):
+        route = "TWIN"
+    elif any(k in q_lower for k in ("invoice", "receivable", "business", "cfo", "stress", "runway", "burn")):
+        route = "BUSINESS"
     elif any(k in q_lower for k in ("budget", "spend", "expense", "subscription", "bill", "pot", "saving")):
         route = "CASHFLOW"
     elif any(k in q_lower for k in ("age", "risk", "portfolio", "stock", "sip", "invest", "retire", "glide")):
@@ -174,12 +204,94 @@ async def tax_credit_agent(state: AdvisorState) -> dict[str, Any]:
     return {"tax_credit_report": report, "execution_trace": trace}
 
 
+async def business_cfo_agent(state: AdvisorState) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    db = get_db()
+    org_id = await _resolve_user_org_id(state["user_id"], state.get("org_id"))
+    if not org_id or db is None:
+        report = {"available": False, "note": "No authorized business organization linked to this user."}
+        trace = _record_step(state, "business_cfo_agent", "skipped", t0, "No authorized organization found")
+        return {"business_report": report, "execution_trace": trace}
+
+    summary = await tool_get_financial_summary(org_id)
+    forecast = await generate_cashflow_forecast(org_id, db, months_back=12, forecast_months=3)
+    delays = await predict_open_invoices(org_id, db)
+    credit_risk = await calculate_credit_risk(org_id, db)
+    stress = await run_business_stress_test(org_id, StressTestRequest(), db)
+
+    report = {
+        "available": True,
+        "org_id": org_id,
+        "cash_balance_inr": summary.get("current_cash_balance_inr", 0),
+        "net_profit_inr": summary.get("net_profit_inr", 0),
+        "credit_risk_score": credit_risk.score,
+        "credit_risk_category": credit_risk.risk_category,
+        "forecast_model": (forecast.model_metadata or {}).get("revenue_model"),
+        "open_receivables_inr": delays.get("total_open_receivables", 0),
+        "high_risk_receivables_inr": delays.get("high_risk_receivables", 0),
+        "ml_avg_delay_days": delays.get("weighted_avg_predicted_delay_days", 0),
+        "stress_min_cash_inr": stress.get("min_stressed_cash", 0),
+        "stress_shortage_detected": stress.get("shortage_detected", False),
+    }
+    trace = _record_step(
+        state,
+        "business_cfo_agent",
+        "completed",
+        t0,
+        f"Org Cash ₹{report['cash_balance_inr']:,.0f}, AR Delay {report['ml_avg_delay_days']}d, Stress Min ₹{report['stress_min_cash_inr']:,.0f}",
+    )
+    return {"business_report": report, "execution_trace": trace}
+
+
+async def financial_twin_agent(state: AdvisorState) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    db = get_db()
+    uid = state["user_id"]
+    org_id = await _resolve_user_org_id(uid, state.get("org_id"))
+    if not org_id or db is None:
+        report = {"available": False, "note": "No organization available for Financial Twin simulation."}
+        trace = _record_step(state, "financial_twin_agent", "skipped", t0, "No organization available")
+        return {"twin_report": report, "execution_trace": trace}
+
+    link = await db.twin_links.find_one({"user_id": uid, "org_id": org_id, "is_active": True})
+    if not link:
+        report = {"available": False, "org_id": org_id, "note": "Permissioned Financial Twin link not authorized yet."}
+        trace = _record_step(state, "financial_twin_agent", "skipped", t0, "Twin link not authorized")
+        return {"twin_report": report, "execution_trace": trace}
+
+    sim = await simulate_financial_twin(
+        uid,
+        TwinSimulateRequest(org_id=org_id, create_proposals=False),
+        db,
+    )
+    report = {
+        "available": True,
+        "org_id": org_id,
+        "verdict": sim["verdict"],
+        "verdict_summary": sim["verdict_summary"],
+        "safe_withdrawal_recommended": sim["safe_withdrawal_recommended"],
+        "safe_withdrawal_max": sim["safe_withdrawal_max"],
+        "safety_buffer_required": sim["safety_buffer_required"],
+        "goal_impact": sim.get("goal_impact"),
+    }
+    trace = _record_step(
+        state,
+        "financial_twin_agent",
+        "completed",
+        t0,
+        f"Twin Verdict: {report['verdict']} (Safe Draw: ₹{report['safe_withdrawal_recommended']:,.0f}/mo)",
+    )
+    return {"twin_report": report, "execution_trace": trace}
+
+
 async def synthesizer_node(state: AdvisorState) -> dict[str, Any]:
     t0 = time.perf_counter()
     context_payload = {
         "cashflow_budget": state.get("cashflow_report") or {},
         "portfolio_age_glide_path": state.get("portfolio_report") or {},
         "tax_credit_health": state.get("tax_credit_report") or {},
+        "business_cfo_ml": state.get("business_report") or {},
+        "personal_business_twin": state.get("twin_report") or {},
     }
 
     system_msg = (
@@ -196,13 +308,13 @@ async def synthesizer_node(state: AdvisorState) -> dict[str, Any]:
     advice_text = ""
     model_used = settings.LLM_MODEL
 
-    if not is_gemini_provider() and _HAS_LANGGRAPH and ChatOpenAI is not None:
-        try:
+    try:
+        if not is_gemini_provider() and _HAS_LANGGRAPH and ChatOpenAI is not None:
             llm_kwargs: dict[str, Any] = {
                 "model": settings.LLM_MODEL,
                 "base_url": settings.LLM_BASE_URL,
                 "api_key": settings.LLM_API_KEY or "lm-studio",
-                "timeout": 45.0,
+                "timeout": 30.0,
                 "max_tokens": 500,
             }
             if settings.LLM_REASONING_EFFORT:
@@ -213,15 +325,18 @@ async def synthesizer_node(state: AdvisorState) -> dict[str, Any]:
                 HumanMessage(content=human_msg),
             ])
             advice_text = strip_think_tags(str(resp.content or ""))
-        except Exception as e:
-            advice_text = ""
-            model_used = f"deterministic-fallback ({type(e).__name__})"
+        elif settings.LLM_API_KEY or settings.OPENROUTER_API_KEY:
+            advice_text = await generate_text(human_msg, system_prompt=system_msg)
+    except Exception as e:
+        advice_text = ""
+        model_used = f"deterministic-fallback ({type(e).__name__})"
 
     if not advice_text:
-        # Deterministic LangGraph fallback if local LLM server is unreachable
         cf = state.get("cashflow_report") or {}
         pf = state.get("portfolio_report") or {}
         tc = state.get("tax_credit_report") or {}
+        bz = state.get("business_report") or {}
+        tw = state.get("twin_report") or {}
         parts = ["### Multi-Agent Financial Synthesis (Offline Deterministic Mode)"]
         if cf:
             parts.append(
@@ -241,6 +356,17 @@ async def synthesizer_node(state: AdvisorState) -> dict[str, Any]:
                 f"- **Credit & Resilience:** Estimated credit score {tc.get('credit_score')} ({tc.get('credit_risk')}), "
                 f"monthly EMI ₹{tc.get('monthly_emi', 0):,.0f}."
             )
+        if bz.get("available"):
+            parts.append(
+                f"- **Business CFO ML:** Cash ₹{bz.get('cash_balance_inr', 0):,.0f}, Credit Risk {bz.get('credit_risk_score')}/1000, "
+                f"Open AR ₹{bz.get('open_receivables_inr', 0):,.0f} (ML avg delay {bz.get('ml_avg_delay_days')}d), "
+                f"Stress Test Min Cash ₹{bz.get('stress_min_cash_inr', 0):,.0f}."
+            )
+        if tw.get("available"):
+            parts.append(
+                f"- **Personal–Business Twin:** Verdict **{tw.get('verdict')}** — recommended safe draw "
+                f"₹{tw.get('safe_withdrawal_recommended', 0):,.0f}/mo (max ₹{tw.get('safe_withdrawal_max', 0):,.0f}/mo)."
+            )
         advice_text = "\n".join(parts)
 
     trace = _record_step(
@@ -248,17 +374,23 @@ async def synthesizer_node(state: AdvisorState) -> dict[str, Any]:
         "synthesizer_node",
         "completed",
         t0,
-        f"Synthesized advice via LangChain ({model_used})",
+        f"Synthesized advice via unified LLM ({model_used})",
     )
     return {"final_advice": advice_text, "llm_model_used": model_used, "execution_trace": trace}
 
 
-def _route_edge(state: AdvisorState) -> Literal["cashflow_budget_agent", "portfolio_age_agent", "tax_credit_agent"]:
+def _route_edge(state: AdvisorState) -> Literal[
+    "cashflow_budget_agent", "portfolio_age_agent", "tax_credit_agent", "business_cfo_agent", "financial_twin_agent"
+]:
     r = state.get("route", "FULL")
     if r == "PORTFOLIO":
         return "portfolio_age_agent"
     if r == "TAX_CREDIT":
         return "tax_credit_agent"
+    if r == "BUSINESS":
+        return "business_cfo_agent"
+    if r == "TWIN":
+        return "financial_twin_agent"
     return "cashflow_budget_agent"
 
 
@@ -270,6 +402,14 @@ def _after_portfolio(state: AdvisorState) -> Literal["tax_credit_agent", "synthe
     return "tax_credit_agent" if state.get("route") == "FULL" else "synthesizer_node"
 
 
+def _after_tax(state: AdvisorState) -> Literal["business_cfo_agent", "synthesizer_node"]:
+    return "business_cfo_agent" if state.get("route") == "FULL" else "synthesizer_node"
+
+
+def _after_business(state: AdvisorState) -> Literal["financial_twin_agent", "synthesizer_node"]:
+    return "financial_twin_agent" if state.get("route") in ("FULL", "BUSINESS") else "synthesizer_node"
+
+
 def build_advisor_graph():
     if not _HAS_LANGGRAPH or StateGraph is None:
         return None
@@ -278,13 +418,17 @@ def build_advisor_graph():
     builder.add_node("cashflow_budget_agent", cashflow_budget_agent)
     builder.add_node("portfolio_age_agent", portfolio_age_agent)
     builder.add_node("tax_credit_agent", tax_credit_agent)
+    builder.add_node("business_cfo_agent", business_cfo_agent)
+    builder.add_node("financial_twin_agent", financial_twin_agent)
     builder.add_node("synthesizer_node", synthesizer_node)
 
     builder.add_edge(START, "router_node")
     builder.add_conditional_edges("router_node", _route_edge)
     builder.add_conditional_edges("cashflow_budget_agent", _after_cashflow)
     builder.add_conditional_edges("portfolio_age_agent", _after_portfolio)
-    builder.add_edge("tax_credit_agent", "synthesizer_node")
+    builder.add_conditional_edges("tax_credit_agent", _after_tax)
+    builder.add_conditional_edges("business_cfo_agent", _after_business)
+    builder.add_edge("financial_twin_agent", "synthesizer_node")
     builder.add_edge("synthesizer_node", END)
     return builder.compile()
 
@@ -301,19 +445,32 @@ async def _run_fallback_graph(state: AdvisorState) -> AdvisorState:
         state.update(await tax_credit_agent(state))
     elif route == "CASHFLOW":
         state.update(await cashflow_budget_agent(state))
+    elif route == "BUSINESS":
+        state.update(await business_cfo_agent(state))
+        state.update(await financial_twin_agent(state))
+    elif route == "TWIN":
+        state.update(await financial_twin_agent(state))
     else:
         state.update(await cashflow_budget_agent(state))
         state.update(await portfolio_age_agent(state))
         state.update(await tax_credit_agent(state))
+        state.update(await business_cfo_agent(state))
+        state.update(await financial_twin_agent(state))
     state.update(await synthesizer_node(state))
     return state
 
 
-async def run_langgraph_advisor(user_id: str, query: str, focus_mode: str = "AUTO") -> dict[str, Any]:
+async def run_langgraph_advisor(
+    user_id: str,
+    query: str,
+    focus_mode: str = "AUTO",
+    org_id: Optional[str] = None,
+) -> dict[str, Any]:
     """Execute the compiled LangGraph multi-agent workflow and return state + trace."""
     t_total = time.perf_counter()
     initial_state: AdvisorState = {
         "user_id": user_id,
+        "org_id": org_id,
         "query": query,
         "focus_mode": focus_mode,
         "nlp_analysis": {},
@@ -321,6 +478,8 @@ async def run_langgraph_advisor(user_id: str, query: str, focus_mode: str = "AUT
         "cashflow_report": {},
         "portfolio_report": {},
         "tax_credit_report": {},
+        "business_report": {},
+        "twin_report": {},
         "final_advice": "",
         "llm_model_used": settings.LLM_MODEL,
         "execution_trace": [],
@@ -329,6 +488,7 @@ async def run_langgraph_advisor(user_id: str, query: str, focus_mode: str = "AUT
         result = await _COMPILED_GRAPH.ainvoke(initial_state)
     else:
         result = await _run_fallback_graph(initial_state)
+
     return {
         "query": query,
         "route": result["route"],
@@ -339,6 +499,8 @@ async def run_langgraph_advisor(user_id: str, query: str, focus_mode: str = "AUT
             "cashflow_budget": result.get("cashflow_report") or None,
             "portfolio_age": result.get("portfolio_report") or None,
             "tax_credit": result.get("tax_credit_report") or None,
+            "business_cfo": result.get("business_report") or None,
+            "financial_twin": result.get("twin_report") or None,
         },
         "final_advice": result["final_advice"],
         "execution_trace": result["execution_trace"],
@@ -348,16 +510,18 @@ async def run_langgraph_advisor(user_id: str, query: str, focus_mode: str = "AUT
                 "cashflow_budget_agent",
                 "portfolio_age_agent",
                 "tax_credit_agent",
+                "business_cfo_agent",
+                "financial_twin_agent",
                 "synthesizer_node",
             ],
             "edges": [
                 ["START", "router_node"],
-                ["router_node", "cashflow_budget_agent"],
-                ["router_node", "portfolio_age_agent"],
-                ["router_node", "tax_credit_agent"],
+                ["router_node", "cashflow_budget_agent | portfolio_age_agent | tax_credit_agent | business_cfo_agent | financial_twin_agent"],
                 ["cashflow_budget_agent", "portfolio_age_agent (if FULL) / synthesizer_node"],
                 ["portfolio_age_agent", "tax_credit_agent (if FULL) / synthesizer_node"],
-                ["tax_credit_agent", "synthesizer_node"],
+                ["tax_credit_agent", "business_cfo_agent (if FULL) / synthesizer_node"],
+                ["business_cfo_agent", "financial_twin_agent (if FULL/BUSINESS) / synthesizer_node"],
+                ["financial_twin_agent", "synthesizer_node"],
                 ["synthesizer_node", "END"],
             ],
         },
