@@ -727,6 +727,32 @@ def build_deterministic_plan(
             ],
         )
 
+    if not _is_pure_nav and any(k in q for k in ("customer segment", "customer cluster", "payment behavior", "concentration risk", "rfm")):
+        return ExecutionPlan(
+            intent="business_customer_segments",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.customer_segments",
+                    arguments={"org_id": _org_hint},
+                    rationale="Cluster B2B customers by payment punctuality and revenue concentration.",
+                )
+            ],
+        )
+
+    if not _is_pure_nav and any(k in q for k in ("duplicate bill", "duplicate expense", "duplicate invoice", "scan duplicate", "find duplicate", "double bill")):
+        return ExecutionPlan(
+            intent="business_duplicate_scan",
+            steps=[
+                PlannedStep(
+                    step_id="s1",
+                    tool="business.duplicate_scan",
+                    arguments={"org_id": _org_hint},
+                    rationale="Scan organization expenses and invoices for near-duplicate postings.",
+                )
+            ],
+        )
+
     if not _is_pure_nav and any(k in q for k in ("invoice", "receivable")) and any(k in q for k in ("list", "show", "aging", "open", "status", "check")):
         status_filter = "OVERDUE" if "overdue" in q else ("PAID" if "paid" in q else None)
         return ExecutionPlan(
@@ -1070,6 +1096,18 @@ def build_deterministic_plan(
                 steps=[PlannedStep(step_id="s1", tool="income.summary", arguments={}, rationale="Summarize personal income streams.")],
             )
 
+        if any(k in q for k in ("budget overrun", "forecast budget", "budget forecast", "overshoot budget", "predict budget")):
+            return ExecutionPlan(
+                intent="budget_ml_forecast",
+                steps=[PlannedStep(step_id="s1", tool="budget.ml_forecast", arguments={}, rationale="Predict mid-month category budget overruns.")],
+            )
+
+        if any(k in q for k in ("portfolio risk", "diversification score", "value at risk", "var", "correlation cluster", "holding risk")):
+            return ExecutionPlan(
+                intent="portfolio_ml_risk",
+                steps=[PlannedStep(step_id="s1", tool="investment.ml_risk", arguments={}, rationale="Evaluate portfolio risk clustering and 95% monthly VaR.")],
+            )
+
         if any(k in q for k in ("portfolio", "holdings")) and any(k in q for k in ("summary", "value", "performance", "pnl", "return", "allocation", "how")):
             return ExecutionPlan(
                 intent="portfolio_summary",
@@ -1273,6 +1311,30 @@ async def build_execution_plan(
     )
     if det is not None:
         return det
+
+    # Offline calibrated ML semantic intent classifier before LLM calls (never handles mutations or vague general chat)
+    cleaned_sem = strip_wake_prefix(raw_text).lower()
+    if any(k in cleaned_sem for k in ("overrun", "value at risk", "diversif", "customer segment", "duplicate", "double bill", "reconcil", "concentration")):
+        from app.jarvis.semantic_router import get_semantic_router
+        sem_hit = get_semantic_router().predict(cleaned_sem)
+        if sem_hit and sem_hit["tool"] in eligible_tool_names:
+            tname = sem_hit["tool"]
+            sem_args: dict[str, Any] = {}
+            if tname.startswith("business.") or tname == "twin.simulate":
+                sem_args["org_id"] = context.active_org_id
+            return ExecutionPlan(
+                intent=f"semantic_{tname.replace('.', '_')}",
+                dialogue_mode=DialogueDecisionType.TASK_REQUEST,
+                steps=[
+                    PlannedStep(
+                        step_id="s1",
+                        tool=tname,
+                        arguments=sem_args,
+                        rationale=f"Matched via semantic ML classifier ({sem_hit['confidence']:.2f}).",
+                    )
+                ],
+                planner_source="semantic_ml_router",
+            )
 
     # Optional LLM structured conversational & planning router when API key configured
     if settings.gemini_api_keys_list or settings.LLM_API_KEY or settings.OPENROUTER_API_KEY:

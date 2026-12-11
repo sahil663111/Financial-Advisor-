@@ -39,11 +39,15 @@ class ResolveAnomalyRequest(BaseModel):
 
 
 class CreditRiskResponse(BaseModel):
+    model_config = {"protected_namespaces": ()}
     score: int = Field(..., ge=0, le=1000)
     risk_category: str  # "Low", "Medium", "High"
     positive_factors: List[str]
     risk_factors: List[str]
     last_updated: datetime
+    ml_distress_probability: Optional[float] = None
+    model_version: str = "gbdt-sme-risk-v2"
+    training_source: str = "synthetic_sme_calibration"
 
 
 class ScenarioRequest(BaseModel):

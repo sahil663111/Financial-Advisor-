@@ -40,10 +40,12 @@ async def get_portfolio(
         holdings.append(doc)
 
     if not holdings:
+        from app.ml.portfolio_risk import analyze_portfolio_risk
         return {
             "holdings": [],
             "summary": {"total_invested": 0, "total_value": 0, "total_pnl": 0, "return_pct": 0},
             "allocation": [],
+            "ml_risk": analyze_portfolio_risk([]),
         }
 
     total_invested = sum(h["invested_amount"] for h in holdings)
@@ -62,6 +64,7 @@ async def get_portfolio(
         v = allocation_map[k]["value"]
         allocation_map[k]["percentage"] = round(v / total_value * 100, 1) if total_value > 0 else 0
 
+    from app.ml.portfolio_risk import analyze_portfolio_risk
     return {
         "holdings": holdings,
         "summary": {
@@ -71,7 +74,18 @@ async def get_portfolio(
             "return_pct": round((total_pnl / total_invested * 100), 2) if total_invested > 0 else 0,
         },
         "allocation": list(allocation_map.values()),
+        "ml_risk": analyze_portfolio_risk(holdings),
     }
+
+
+@router.get("/ml-risk")
+async def get_portfolio_ml_risk(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Compute portfolio correlation clustering, diversification score, and 95% monthly VaR."""
+    data = await get_portfolio(current_user=current_user, db=db)
+    return data["ml_risk"]
 
 
 @router.get("/holdings")

@@ -67,6 +67,13 @@ async def submit_jarvis_command(
     return await run_jarvis_command(body, current_user, db)
 
 
+@router.get("/ml-router/eval")
+async def eval_jarvis_semantic_router(current_user: dict = Depends(get_current_user)):
+    """Evaluate offline JARVIS TF-IDF + LogisticRegression semantic intent classifier."""
+    from app.jarvis.semantic_router import get_semantic_router
+    return get_semantic_router().evaluate_training_corpus()
+
+
 @router.get("/runs/{run_id}")
 async def get_run_snapshot(
     run_id: str,

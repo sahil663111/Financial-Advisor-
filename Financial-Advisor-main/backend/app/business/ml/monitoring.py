@@ -16,6 +16,40 @@ def _z_shift(current_mean: float, baseline_mean: float, baseline_std: float) -> 
     return round(abs(current_mean - baseline_mean) / denom, 3)
 
 
+def _compute_psi(expected: list[float], actual: list[float], bins: int = 5) -> float | None:
+    """Compute Population Stability Index (PSI) across quantile bins."""
+    if len(expected) < 5 or len(actual) < 3:
+        return None
+    import numpy as np
+    exp_arr = np.asarray(expected, dtype=float)
+    act_arr = np.asarray(actual, dtype=float)
+    quantiles = np.linspace(0.0, 100.0, bins + 1)
+    edges = np.percentile(exp_arr, quantiles)
+    edges[0] = -float("inf")
+    edges[-1] = float("inf")
+    # Deduplicate edges gracefully if constant distributions exist
+    if len(set(edges[1:-1])) < 1:
+        return 0.0
+    exp_hist, _ = np.histogram(exp_arr, bins=edges)
+    act_hist, _ = np.histogram(act_arr, bins=edges)
+    exp_pct = np.clip(exp_hist / max(len(exp_arr), 1), 1e-4, 1.0)
+    act_pct = np.clip(act_hist / max(len(act_arr), 1), 1e-4, 1.0)
+    psi = float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+    return round(max(0.0, psi), 4)
+
+
+def _compute_ks_two_sample(baseline: list[float], recent: list[float]) -> tuple[float | None, float | None]:
+    """Two-sample Kolmogorov-Smirnov statistic & p-value."""
+    if len(baseline) < 5 or len(recent) < 3:
+        return None, None
+    try:
+        from scipy.stats import ks_2samp
+        res = ks_2samp(baseline, recent)
+        return round(float(res.statistic), 4), round(float(res.pvalue), 4)
+    except Exception:
+        return None, None
+
+
 async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
     bundle, is_real = _get_active_bundle(org_id)
     delay_metrics = bundle.get("metrics", {})
@@ -99,20 +133,29 @@ async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
             })
 
     exp_drift_z = None
+    exp_psi = None
+    exp_ks_stat, exp_ks_p = None, None
     if len(recent_exp) >= 3 and len(base_exp) >= 5:
         base_m = sum(base_exp) / len(base_exp)
         base_var = sum((x - base_m) ** 2 for x in base_exp) / len(base_exp)
         base_s = math.sqrt(base_var) if base_var > 0 else max(base_m * 0.25, 1.0)
         exp_drift_z = _z_shift(sum(recent_exp) / len(recent_exp), base_m, base_s)
-        if exp_drift_z >= 2.0:
+        exp_psi = _compute_psi(base_exp, recent_exp)
+        exp_ks_stat, exp_ks_p = _compute_ks_two_sample(base_exp, recent_exp)
+        if exp_drift_z >= 2.0 or (exp_psi is not None and exp_psi >= 0.25) or (exp_ks_p is not None and exp_ks_p < 0.01):
             drift_alerts.append({
                 "type": "DATA_DRIFT",
-                "metric": "expense_amount_z_shift",
-                "severity": "WARNING",
-                "value": exp_drift_z,
-                "threshold": 2.0,
-                "message": f"Recent 30d expense distribution shifted by {exp_drift_z} std devs vs 180d history.",
+                "metric": "expense_distribution_drift",
+                "severity": "HIGH" if (exp_psi is not None and exp_psi >= 0.4) else "WARNING",
+                "value": exp_psi if exp_psi is not None else exp_drift_z,
+                "threshold": 0.25 if exp_psi is not None else 2.0,
+                "message": (
+                    f"Recent 30d expense distribution shifted vs 180d history "
+                    f"(z={exp_drift_z}, PSI={exp_psi}, KS_p={exp_ks_p})."
+                ),
             })
+
+    inv_psi = _compute_psi(paid_amounts, open_amounts) if (paid_amounts and open_amounts) else None
 
     # ── Concept / Performance Drift ──────────────────────────────────────────
     delay_shift_days = None
@@ -189,9 +232,24 @@ async def get_ml_monitoring_summary(org_id: str, db) -> dict[str, Any]:
         "drift_monitor": {
             "status": "DRIFT_DETECTED" if drift_alerts else "STABLE",
             "invoice_amount_z_shift": inv_amt_z,
+            "invoice_amount_psi": inv_psi,
             "expense_amount_z_shift": exp_drift_z,
+            "expense_amount_psi": exp_psi,
+            "expense_ks_stat": exp_ks_stat,
+            "expense_ks_pvalue": exp_ks_p,
             "recent_payment_delay_shift_days": delay_shift_days,
             "alerts": drift_alerts,
+        },
+        "ml_subsystems": {
+            "budget_overrun_forecaster": "ridge-pace-v1",
+            "credit_scorer_individual": "gbdt-credit-v2 (synthetic_calibration)",
+            "credit_risk_business": "gbdt-sme-risk-v2 (synthetic_sme_calibration)",
+            "portfolio_risk": "hrp-cluster-var-v1",
+            "emergency_buffer": "volatility-bootstrap-buffer-v1",
+            "customer_segmentation": "kmeans-rfm-delay-v1",
+            "reconciliation_ranker": "tfidf-logreg-recon-v2",
+            "duplicate_detector": "tfidf-dedup-v1",
+            "jarvis_semantic_router": "tfidf-intent-logreg-v1",
         },
         "model_lifecycle": {
             "stage": lifecycle_stage,

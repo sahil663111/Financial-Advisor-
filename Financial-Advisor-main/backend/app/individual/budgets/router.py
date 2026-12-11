@@ -112,6 +112,15 @@ async def get_budgets_and_pots(
             "auto_rule": doc.get("auto_rule"),
         })
 
+    all_user_expenses = [
+        doc async for doc in db.expenses.find({"user_id": user_id}).sort("date", 1).limit(1000)
+    ]
+    from app.ml.budget_forecaster import BudgetOverrunForecaster
+    ml_fc = BudgetOverrunForecaster().forecast_all(budgets, all_user_expenses, reference_date=now)
+    fc_by_cat = ml_fc.get("by_category", {})
+    for b in budgets:
+        b["ml_forecast"] = fc_by_cat.get(b["category"])
+
     return {
         "budgets": budgets,
         "summary": {
@@ -122,7 +131,9 @@ async def get_budgets_and_pots(
             "days_remaining": days_remaining,
             "exceeded_count": sum(1 for b in budgets if b["status"] == "EXCEEDED"),
             "warning_count": sum(1 for b in budgets if b["status"] == "WARNING"),
+            "predicted_overruns_count": ml_fc.get("high_risk_count", 0),
         },
+        "ml_overrun_forecast": ml_fc,
         "pots": pots,
         "pots_summary": {
             "total_saved": round(total_pot_saved, 2),
@@ -130,6 +141,16 @@ async def get_budgets_and_pots(
             "count": len(pots),
         },
     }
+
+
+@router.get("/ml-forecast")
+async def get_budget_ml_forecast(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Dedicated mid-month Ridge budget overrun and category spend forecast endpoint."""
+    data = await get_budgets_and_pots(current_user=current_user, db=db)
+    return data["ml_overrun_forecast"]
 
 
 @router.post("/category")

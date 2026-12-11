@@ -22,6 +22,8 @@ from app.business.ml import invoice_delay_service
 from app.business.ml import reconciliation_service
 from app.business.ml import stress_service
 from app.business.ml import monitoring as ml_monitoring
+from app.business.ml.customer_segmentation import segment_customers
+from app.ml.duplicate_detector import detect_duplicate_records
 from app.ml.recurring.detector import detect_recurring_expenses
 
 router = APIRouter(tags=["Business - ML Intelligence"])
@@ -158,3 +160,30 @@ async def get_ml_monitoring(
 ):
     """Inspect ML model versions, training sources, backtest MAE, and anomaly metrics."""
     return await ml_monitoring.get_ml_monitoring_summary(ctx.org_id, db)
+
+
+@router.get("/organizations/{org_id}/ml/customer-segments")
+async def get_customer_segments(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Cluster B2B customers by RFM & payment delay behavior and assess revenue concentration."""
+    return await segment_customers(ctx.org_id, db)
+
+
+@router.post("/organizations/{org_id}/ml/duplicates/scan")
+async def scan_business_duplicates(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Scan organization expenses and invoices for near-duplicate postings or split bills."""
+    exps = [doc async for doc in db.biz_expenses.find({"org_id": ctx.org_id, "status": {"$ne": "REJECTED"}}).sort("date", -1).limit(300)]
+    invs = [doc async for doc in db.biz_invoices.find({"org_id": ctx.org_id, "status": {"$ne": "CANCELLED"}}).sort("issue_date", -1).limit(300)]
+    exp_scan = detect_duplicate_records(exps, amount_key="amount", date_key="date")
+    inv_scan = detect_duplicate_records(invs, amount_key="total_amount", date_key="issue_date")
+    return {
+        "org_id": ctx.org_id,
+        "expenses_duplicate_scan": exp_scan,
+        "invoices_duplicate_scan": inv_scan,
+        "total_flagged_pairs": exp_scan["duplicate_count"] + inv_scan["duplicate_count"],
+    }

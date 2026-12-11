@@ -505,44 +505,99 @@ def build_extended_tools(RegisteredTool, make_action, EmptyArgs) -> list[Any]:
 
     async def _handle_emergency_fund_check(args: EmergencyFundArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
         from app.individual.net_worth.router import get_net_worth_overview
+        from app.ml.emergency_buffer import size_dynamic_emergency_buffer
+
         nw = await get_net_worth_overview(extra_monthly=0.0, current_user=user, db=db)
         liquid = float(nw["summary"].get("liquid_assets", 0.0) or 0.0)
+        monthly_emi = float(nw["summary"].get("total_monthly_emi", 0.0) or 0.0)
+        incomes = [d async for d in db.income.find({"user_id": user["_id"]}).limit(200)]
+        expenses = [d async for d in db.expenses.find({"user_id": user["_id"]}).limit(500)]
 
-        essential = args.monthly_essential_expense
-        source_note = "explicit essential spend"
-        if essential is None:
-            since = datetime.utcnow() - timedelta(days=90)
-            exp_rows = [d async for d in db.expenses.find({"user_id": user["_id"], "date": {"$gte": since}})]
-            if exp_rows:
-                essential = round(sum(float(d.get("amount") or 0.0) for d in exp_rows) / 3.0, 2)
-                source_note = "90-day average monthly expenses"
-        if not essential or essential <= 0:
+        buf = size_dynamic_emergency_buffer(
+            liquid_assets=liquid,
+            incomes=incomes,
+            expenses=expenses,
+            monthly_emi=monthly_emi,
+            explicit_essential_expense=args.monthly_essential_expense,
+            requested_months=args.target_months,
+        )
+        if not buf.get("available"):
             return {
                 "status": "SUCCEEDED",
-                "available": False,
-                "liquid_assets": liquid,
+                **buf,
                 "summary": f"Current liquid assets are ₹{liquid:,.0f}, but no monthly expense baseline exists. Provide monthly expenses (e.g. 'Check 6-month emergency fund for ₹40,000 monthly expenses').",
             }
-        target_corpus = round(essential * args.target_months, 2)
-        coverage_months = round(liquid / essential, 1)
-        gap = round(max(0.0, target_corpus - liquid), 2)
-        surplus = round(max(0.0, liquid - target_corpus), 2)
-        status_label = "ADEQUATE" if gap == 0 else ("LOW" if coverage_months >= 3 else "CRITICAL")
+        gap = buf["shortfall_inr"]
+        surplus = buf["surplus_inr"]
         return {
             "status": "SUCCEEDED",
-            "status_label": status_label,
-            "liquid_assets": liquid,
-            "monthly_essential_expense": essential,
-            "target_months": args.target_months,
-            "target_corpus": target_corpus,
-            "coverage_months": coverage_months,
-            "shortfall_inr": gap,
-            "surplus_inr": surplus,
-            "evidence": {"source": f"liquid_assets + {source_note}", "deterministic": True},
+            **buf,
+            "evidence": {"source": f"liquid_assets + {buf['expense_source']}", "model": buf["model_version"]},
             "summary": (
-                f"Emergency fund covers {coverage_months} month(s) (₹{liquid:,.0f} liquid vs ₹{target_corpus:,.0f} target for {args.target_months} months). "
+                f"Emergency fund covers {buf['coverage_months']} month(s) (₹{liquid:,.0f} liquid vs ₹{buf['target_corpus']:,.0f} for {buf['target_months']}m; "
+                f"volatility-adjusted recommendation: {buf['recommended_months']}m, 6m shock survival {buf['shock_survival_prob_6m'] * 100:.0f}%). "
                 + (f"Shortfall: ₹{gap:,.0f}." if gap > 0 else f"Surplus: ₹{surplus:,.0f}.")
             ),
+        }
+
+    async def _handle_budget_ml_forecast(args, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+        from app.individual.budgets.router import get_budgets_and_pots
+        data = await get_budgets_and_pots(current_user=user, db=db)
+        fc = data.get("ml_overrun_forecast") or {}
+        high = fc.get("high_risk_categories") or []
+        return {
+            "status": "SUCCEEDED",
+            **fc,
+            "evidence": {"source": "BudgetOverrunForecaster + db.expenses + db.ind_budgets"},
+            "summary": (
+                f"Budget ML Forecast ({fc.get('model_version')}): {len(high)} category budget(s) at high overrun risk"
+                + (f" ({', '.join(high)})." if high else " — all budgets on track.")
+            ),
+        }
+
+    async def _handle_portfolio_ml_risk(args, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+        from app.individual.investments.router import get_portfolio_ml_risk
+        risk = await get_portfolio_ml_risk(current_user=user, db=db)
+        if not risk.get("has_holdings"):
+            return {"status": "SUCCEEDED", **risk, "summary": "No holdings found to run portfolio ML risk clustering."}
+        return {
+            "status": "SUCCEEDED",
+            **risk,
+            "evidence": {"source": "portfolio_risk.analyzer + db.investments"},
+            "summary": (
+                f"Portfolio Risk ({risk['model_version']}): Volatility {risk['annualized_volatility_pct']}% | "
+                f"95% 1m VaR ₹{risk['monthly_var_95_inr']:,.0f} | Diversification {risk['diversification_score']}/100 across {len(risk['clusters'])} cluster(s)."
+            ),
+        }
+
+    async def _handle_business_customer_segments(args: BusinessOrgOnlyArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+        from app.business.ml.customer_segmentation import segment_customers
+        seg = await segment_customers(org_id=org_id, db=db)
+        conc = seg.get("concentration") or {}
+        return {
+            "status": "SUCCEEDED",
+            **seg,
+            "evidence": {"source": "kmeans-rfm-delay-v1 + db.biz_invoices", "org_id": org_id},
+            "summary": (
+                f"Segmented {seg.get('customer_count', 0)} customer(s); top customer share {conc.get('top_customer_share_pct', 0)}% "
+                f"(concentration risk: {conc.get('concentration_risk', 'NONE')})."
+            ),
+        }
+
+    async def _handle_business_duplicate_scan(args: BusinessOrgOnlyArgs, user: dict, org_id: Optional[str], db) -> dict[str, Any]:
+        from app.ml.duplicate_detector import detect_duplicate_records
+        exps = [doc async for doc in db.biz_expenses.find({"org_id": org_id, "status": {"$ne": "REJECTED"}}).sort("date", -1).limit(300)]
+        invs = [doc async for doc in db.biz_invoices.find({"org_id": org_id, "status": {"$ne": "CANCELLED"}}).sort("issue_date", -1).limit(300)]
+        exp_scan = detect_duplicate_records(exps, amount_key="amount", date_key="date")
+        inv_scan = detect_duplicate_records(invs, amount_key="total_amount", date_key="issue_date")
+        total_flags = exp_scan["duplicate_count"] + inv_scan["duplicate_count"]
+        return {
+            "status": "SUCCEEDED",
+            "expenses_duplicate_scan": exp_scan,
+            "invoices_duplicate_scan": inv_scan,
+            "total_flagged_pairs": total_flags,
+            "evidence": {"source": "tfidf-dedup-v1", "org_id": org_id},
+            "summary": f"Scanned {exp_scan['records_scanned']} expenses & {inv_scan['records_scanned']} invoices; flagged {total_flags} potential duplicate pair(s).",
         }
 
     # ── Business CFO, Sales, Accounting, Payroll & ML Handlers ────────────────
@@ -973,5 +1028,61 @@ def build_extended_tools(RegisteredTool, make_action, EmptyArgs) -> list[Any]:
             ),
             BusinessPayrollArgs,
             _handle_business_payroll_summary,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="budget.ml_forecast",
+                category="budgets",
+                description="Predict mid-month personal category budget overruns using Ridge pace regression.",
+                examples=["Forecast my budget overruns for this month"],
+                risk_class=RiskClass.READ,
+                default_policy=ExecutionPolicy.AUTO,
+                input_schema=EmptyArgs.model_json_schema(),
+            ),
+            EmptyArgs,
+            _handle_budget_ml_forecast,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="investment.ml_risk",
+                category="personal_finance",
+                description="Analyze portfolio correlation clusters, 95% 1-month VaR, volatility, and diversification score.",
+                examples=["Analyze my portfolio risk and correlation clusters"],
+                risk_class=RiskClass.READ,
+                default_policy=ExecutionPolicy.AUTO,
+                input_schema=EmptyArgs.model_json_schema(),
+            ),
+            EmptyArgs,
+            _handle_portfolio_ml_risk,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="business.customer_segments",
+                category="business_ml",
+                description="Cluster business customers by payment speed and receivables concentration risk (KMeans + HHI).",
+                examples=["Segment our business customers by payment behavior"],
+                risk_class=RiskClass.READ,
+                default_policy=ExecutionPolicy.AUTO,
+                requires_org=True,
+                org_permission="read",
+                input_schema=BusinessOrgOnlyArgs.model_json_schema(),
+            ),
+            BusinessOrgOnlyArgs,
+            _handle_business_customer_segments,
+        ),
+        RegisteredTool(
+            ToolSpec(
+                name="business.duplicate_scan",
+                category="business_ml",
+                description="Scan business expenses and invoices for duplicate bills or split-approval patterns (TF-IDF).",
+                examples=["Scan company expenses and invoices for duplicates"],
+                risk_class=RiskClass.READ,
+                default_policy=ExecutionPolicy.AUTO,
+                requires_org=True,
+                org_permission="read",
+                input_schema=BusinessOrgOnlyArgs.model_json_schema(),
+            ),
+            BusinessOrgOnlyArgs,
+            _handle_business_duplicate_scan,
         ),
     ]

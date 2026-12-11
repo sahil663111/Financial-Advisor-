@@ -62,3 +62,7 @@ All JARVIS tools are registered in `backend/app/jarvis/tools/registry.py` with `
 | `business.trial_balance` | `business_cfo` | `READ` | `AUTO` | Org + `view_statements` | `accounting.trial_balance_service.get_trial_balance` |
 | `business.reconcile_suggest` | `business_ml` | `READ` | `AUTO` | Org + `read` | `ml.reconciliation_service.suggest_reconciliation_matches` |
 | `business.payroll_summary` | `business_cfo` | `READ` | `AUTO` | Org + `view_statements` | `payroll.payroll_service.list_payroll_runs` |
+| `budget.ml_forecast` | `budgets` | `READ` | `AUTO` | `user_id` from JWT | `ml.budget_forecaster.BudgetOverrunForecaster` |
+| `investment.ml_risk` | `personal_finance` | `READ` | `AUTO` | `user_id` from JWT | `ml.portfolio_risk.analyze_portfolio_risk` |
+| `business.customer_segments` | `business_ml` | `READ` | `AUTO` | Org + `read` | `business.ml.customer_segmentation.segment_customers` |
+| `business.duplicate_scan` | `business_ml` | `READ` | `AUTO` | Org + `read` | `ml.duplicate_detector.detect_duplicate_records` |

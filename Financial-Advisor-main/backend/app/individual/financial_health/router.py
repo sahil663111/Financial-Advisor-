@@ -174,3 +174,25 @@ async def get_health_history(
         doc["_id"] = str(doc["_id"])
         history.append(doc)
     return history
+
+
+@router.get("/emergency-buffer")
+async def get_dynamic_emergency_buffer(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Compute adaptive emergency fund months & 6-month bootstrap shock survival probability."""
+    from app.individual.net_worth.router import get_net_worth_overview
+    from app.ml.emergency_buffer import size_dynamic_emergency_buffer
+
+    nw = await get_net_worth_overview(extra_monthly=0.0, current_user=current_user, db=db)
+    liquid = float(nw["summary"].get("liquid_assets", 0.0) or 0.0)
+    monthly_emi = float(nw["summary"].get("total_monthly_emi", 0.0) or 0.0)
+    incomes = [d async for d in db.income.find({"user_id": current_user["_id"]}).limit(200)]
+    expenses = [d async for d in db.expenses.find({"user_id": current_user["_id"]}).limit(500)]
+    return size_dynamic_emergency_buffer(
+        liquid_assets=liquid,
+        incomes=incomes,
+        expenses=expenses,
+        monthly_emi=monthly_emi,
+    )

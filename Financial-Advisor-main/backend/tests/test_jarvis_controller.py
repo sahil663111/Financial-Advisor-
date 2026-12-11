@@ -703,14 +703,14 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         from app.jarvis.tools.registry import TOOL_REGISTRY
 
         self.assertGreaterEqual(len(TOOL_REGISTRY), 50)
-        self.assertEqual(len(TOOL_REGISTRY), 58)
+        self.assertEqual(len(TOOL_REGISTRY), 62)
 
         u = self._register_user("extended_personal@example.com")
         headers = {"X-Access-Token": u["access_token"]}
         ctx = {"page_key": "individual_dashboard", "current_path": "/individual/dashboard", "filters": {}}
 
         caps = self.client.get("/api/v1/jarvis/capabilities", headers=headers).json()
-        self.assertEqual(len(caps["tools"]), 58)
+        self.assertEqual(len(caps["tools"]), 62)
 
         # 1. Income creation (approval gated) + Income summary
         inc_cmd = self.client.post(
