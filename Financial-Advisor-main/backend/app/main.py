@@ -20,6 +20,12 @@ from app.individual.goals.router import router as goals_router
 from app.individual.retirement.router import router as retirement_router
 from app.individual.financial_health.router import router as financial_health_router
 from app.individual.ai.router import router as ai_router
+from app.individual.recommendations.router import router as recommendations_router
+from app.individual.budgets.router import router as budgets_router
+from app.individual.subscriptions.router import router as subscriptions_router
+from app.individual.net_worth.router import router as net_worth_router
+from app.individual.ai_lab.router import router as ai_lab_router
+from app.individual.simulations.router import router as simulations_router
 from app.business.router import router as business_router
 from app.twin.router import router as twin_router
 
@@ -85,6 +91,12 @@ app.include_router(goals_router, prefix=f"{API_V1}/individual")
 app.include_router(retirement_router, prefix=f"{API_V1}/individual")
 app.include_router(financial_health_router, prefix=f"{API_V1}/individual")
 app.include_router(ai_router, prefix=f"{API_V1}/individual")
+app.include_router(recommendations_router, prefix=f"{API_V1}/individual")
+app.include_router(budgets_router, prefix=f"{API_V1}/individual")
+app.include_router(subscriptions_router, prefix=f"{API_V1}/individual")
+app.include_router(net_worth_router, prefix=f"{API_V1}/individual")
+app.include_router(ai_lab_router, prefix=f"{API_V1}/individual")
+app.include_router(simulations_router, prefix=f"{API_V1}/individual")
 
 # Business
 app.include_router(business_router, prefix=f"{API_V1}")

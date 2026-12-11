@@ -197,6 +197,71 @@ async def get_goals(user_id: str) -> dict:
     return {"count": len(result), "goals": result}
 
 
+async def get_personalized_age_plan(user_id: str, age: Optional[int] = None) -> dict:
+    """Get age-based risk appetite score, asset allocation glide path, and personalized recommendations."""
+    from app.individual.recommendations.planner import generate_personalized_plan
+    db = get_db()
+    plan = await generate_personalized_plan(user_id=user_id, db=db, age_override=age)
+    return {
+        "age": plan["age"],
+        "retirement_age": plan["retirement_age"],
+        "years_to_retire": plan["years_to_retire"],
+        "life_stage": plan["life_stage"]["label"],
+        "risk_appetite_score": plan["risk_appetite_score"],
+        "risk_label": plan["risk_label"],
+        "expected_return_pct": plan["expected_return_pct"],
+        "target_allocation": plan["target_allocation"],
+        "actual_allocation": plan["actual_allocation"],
+        "monthly_surplus_plan": plan["monthly_surplus_plan"],
+        "suggestions": plan["suggestions"],
+    }
+
+
+async def get_budgets_and_pots_summary(user_id: str) -> dict:
+    """Get monthly category budgets utilization and savings pots."""
+    db = get_db()
+    now = datetime.utcnow()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    spent_map = {}
+    async for d in db.expenses.aggregate([
+        {"$match": {"user_id": user_id, "date": {"$gte": month_start}}},
+        {"$group": {"_id": "$category", "total": {"$sum": "$amount"}}},
+    ]):
+        spent_map[d["_id"]] = d["total"]
+
+    budgets = []
+    async for b in db.ind_budgets.find({"user_id": user_id}):
+        spent = spent_map.get(b["category"], 0.0)
+        limit_amt = b["monthly_limit"]
+        budgets.append({
+            "category": b["category"],
+            "limit_inr": limit_amt,
+            "spent_inr": round(spent, 2),
+            "utilization_pct": round(spent / max(limit_amt, 1) * 100, 1),
+        })
+
+    pots = [
+        {"name": p["name"], "saved_inr": p["current_amount"], "target_inr": p["target_amount"]}
+        async for p in db.savings_pots.find({"user_id": user_id})
+    ]
+    return {"budgets": budgets, "savings_pots": pots}
+
+
+async def get_subscriptions_summary(user_id: str) -> dict:
+    """Get active recurring bills and subscriptions."""
+    db = get_db()
+    subs = [s async for s in db.ind_subscriptions.find({"user_id": user_id, "is_active": True})]
+    monthly_total = 0.0
+    items = []
+    for s in subs:
+        amt = float(s["amount"])
+        cyc = s.get("billing_cycle", "MONTHLY")
+        m_eq = amt / 12 if cyc == "YEARLY" else (amt / 3 if cyc == "QUARTERLY" else amt)
+        monthly_total += m_eq
+        items.append({"name": s["name"], "amount_inr": amt, "cycle": cyc, "next_due": s["next_due_date"].strftime("%Y-%m-%d")})
+    return {"active_count": len(items), "monthly_burn_inr": round(monthly_total, 2), "subscriptions": items}
+
+
 # Tool definitions for Gemini function calling
 TOOL_DEFINITIONS = [
     {
@@ -269,6 +334,27 @@ TOOL_DEFINITIONS = [
             "required": [],
         },
     },
+    {
+        "name": "get_personalized_age_plan",
+        "description": "Get the user's age-based personalized investment plan, decaying risk appetite score (0-100), target vs actual asset allocation, monthly surplus SIP plan, and personalized suggestions",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "age": {"type": "integer", "description": "Optional age override (18-90) to simulate plan for a specific age"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "get_budgets_and_pots_summary",
+        "description": "Get the user's monthly category budgets, spent amounts, utilization percentages, and savings pots",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "get_subscriptions_summary",
+        "description": "Get the user's active recurring subscriptions and bills with monthly burn and due dates",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
 ]
 
 # Tool function dispatch map
@@ -280,4 +366,7 @@ TOOL_FUNCTIONS = {
     "get_credit_profile": get_credit_profile,
     "get_financial_health": get_financial_health,
     "get_goals": get_goals,
+    "get_personalized_age_plan": get_personalized_age_plan,
+    "get_budgets_and_pots_summary": get_budgets_and_pots_summary,
+    "get_subscriptions_summary": get_subscriptions_summary,
 }

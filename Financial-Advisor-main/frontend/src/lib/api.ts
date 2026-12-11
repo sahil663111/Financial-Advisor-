@@ -219,6 +219,95 @@ export const goals = {
     request<any>(`/individual/goals/${id}/reverse-plan`, { method: 'POST', body: JSON.stringify(data || {}) }),
 };
 
+// ─── Personalized Age-Based Plan ──────────────────────────────────────────────
+export const personalizedPlan = {
+  get: (params?: { age?: number; retirement_age?: number; risk_preference?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.age !== undefined) qs.set('age', String(params.age));
+    if (params?.retirement_age !== undefined) qs.set('retirement_age', String(params.retirement_age));
+    if (params?.risk_preference) qs.set('risk_preference', params.risk_preference);
+    const query = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/individual/plan/personalized${query}`);
+  },
+  savePreferences: (data: { age: number; retirement_age: number; risk_preference: string }) =>
+    request('/individual/plan/preferences', { method: 'PUT', body: JSON.stringify(data) }),
+};
+
+// ─── Individual Budgets & Savings Pots ─────────────────────────────────────────
+export const indBudgets = {
+  getAll: () => request('/individual/budgets/'),
+  upsertCategory: (data: { category: string; monthly_limit: number; alert_threshold_pct?: number }) =>
+    request('/individual/budgets/category', { method: 'POST', body: JSON.stringify(data) }),
+  deleteCategory: (id: string) =>
+    request(`/individual/budgets/category/${id}`, { method: 'DELETE' }),
+  createPot: (data: { name: string; target_amount: number; current_amount?: number; icon?: string; color?: string; auto_rule?: string }) =>
+    request('/individual/budgets/pots', { method: 'POST', body: JSON.stringify(data) }),
+  transferPot: (id: string, amount: number, direction: 'DEPOSIT' | 'WITHDRAW') =>
+    request(`/individual/budgets/pots/${id}/transfer`, { method: 'POST', body: JSON.stringify({ amount, direction }) }),
+  deletePot: (id: string) =>
+    request(`/individual/budgets/pots/${id}`, { method: 'DELETE' }),
+};
+
+// ─── Individual Subscriptions & Recurring Bills ────────────────────────────────
+export const indSubscriptions = {
+  list: () => request('/individual/subscriptions/'),
+  create: (data: object) =>
+    request('/individual/subscriptions/', { method: 'POST', body: JSON.stringify(data) }),
+  update: (id: string, data: object) =>
+    request(`/individual/subscriptions/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  markPaid: (id: string) =>
+    request(`/individual/subscriptions/${id}/mark-paid`, { method: 'POST' }),
+  delete: (id: string) =>
+    request(`/individual/subscriptions/${id}`, { method: 'DELETE' }),
+};
+
+// ─── Individual Net Worth & Debt Payoff ────────────────────────────────────────
+export const indNetWorth = {
+  get: (extraMonthly = 0) => request(`/individual/net-worth/?extra_monthly=${extraMonthly}`),
+  addItem: (data: object) =>
+    request('/individual/net-worth/items', { method: 'POST', body: JSON.stringify(data) }),
+  updateItem: (id: string, data: object) =>
+    request(`/individual/net-worth/items/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteItem: (id: string) =>
+    request(`/individual/net-worth/items/${id}`, { method: 'DELETE' }),
+};
+
+// ─── Individual AI, NLP, LangGraph & MCP Lab ──────────────────────────────────
+export const aiLab = {
+  nlpParse: (text: string) =>
+    request<any>('/individual/ai-lab/nlp/parse', { method: 'POST', body: JSON.stringify({ text }) }),
+  nlpCommit: (text: string) =>
+    request<{
+      saved_to: string;
+      record_id: string;
+      parsed: {
+        amount: number;
+        category: string;
+        merchant?: string;
+        payment_method?: string;
+        confidence?: number;
+      };
+    }>('/individual/ai-lab/nlp/commit', { method: 'POST', body: JSON.stringify({ text }) }),
+  runLangGraph: (query: string, focus_mode = 'AUTO') =>
+    request<any>('/individual/ai-lab/langgraph/run', { method: 'POST', body: JSON.stringify({ query, focus_mode }) }),
+  mcpManifest: () => request<any>('/individual/ai-lab/mcp/manifest'),
+  mcpCall: (name: string, argumentsObj: Record<string, any> = {}) =>
+    request<any>('/individual/ai-lab/mcp/call', { method: 'POST', body: JSON.stringify({ name, arguments: argumentsObj }) }),
+  mcpReadResource: (uri: string) =>
+    request<any>('/individual/ai-lab/mcp/resource', { method: 'POST', body: JSON.stringify({ uri }) }),
+};
+
+// ─── Monte Carlo FIRE & Stress-Test Lab ──────────────────────────────────────
+export const simulations = {
+  baseline: () => request<any>('/individual/simulations/baseline'),
+  run: (payload: object) =>
+    request<any>('/individual/simulations/run', { method: 'POST', body: JSON.stringify(payload) }),
+  saveScenario: (name: string, params: object) =>
+    request<any>('/individual/simulations/scenarios', { method: 'POST', body: JSON.stringify({ name, params }) }),
+  deleteScenario: (id: string) =>
+    request<any>(`/individual/simulations/scenarios/${id}`, { method: 'DELETE' }),
+};
+
 // ─── Retirement ───────────────────────────────────────────────────────────────
 // Backend routes: "/plan" "/calculate" → no trailing slash
 export const retirement = {

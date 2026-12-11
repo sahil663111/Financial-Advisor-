@@ -10,9 +10,17 @@ is_mock_db = False
 
 
 async def seed_local_demo_user():
-    """Initialise the demo user automatically when the mock database is used."""
+    """Initialise the demo user and rich demo data automatically in local dev."""
     if db is None:
         return
+
+    try:
+        from app.demo_seeder import seed_all_demo_data
+        await seed_all_demo_data(db)
+        print("✅ Local demo account seeded with Individual & Business data: demo@financialos.in / Demo@1234")
+        return
+    except Exception as e:
+        print(f"⚠️ Full demo seeder skipped ({e}); ensuring basic demo user.")
 
     existing = await db.users.find_one({"email": "demo@financialos.in"})
     if existing:

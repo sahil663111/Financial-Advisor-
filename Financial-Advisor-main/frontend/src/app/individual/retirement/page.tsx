@@ -5,7 +5,7 @@ import { formatINR } from '@/lib/utils';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Sunset, AlertTriangle, CheckCircle } from 'lucide-react';
 
-const EMPTY = { current_age: 30, retirement_age: 60, life_expectancy: 85, current_monthly_income: 0, current_monthly_expenses: 0, current_investments: 0, inflation_rate: 6, expected_return: 12, post_retirement_return: 7 };
+const EMPTY = { current_age: 30, retirement_age: 60, life_expectancy: 85, current_monthly_income: 0, current_monthly_expenses: 0, current_investments: 0, inflation_rate: 6, expected_return: 12, post_retirement_return: 7, use_age_glide_path: true };
 
 export default function RetirementPage() {
   const [plan, setPlan] = useState<any>(null);
@@ -18,7 +18,7 @@ export default function RetirementPage() {
     api.plan().then((p: any) => {
       if (p.exists) {
         setPlan(p);
-        setForm({ current_age: p.current_age, retirement_age: p.retirement_age, life_expectancy: p.life_expectancy || 85, current_monthly_income: p.current_monthly_income, current_monthly_expenses: p.current_monthly_expenses, current_investments: p.current_investments, inflation_rate: p.inflation_rate, expected_return: p.expected_return, post_retirement_return: p.post_retirement_return || 7 });
+        setForm({ current_age: p.current_age, retirement_age: p.retirement_age, life_expectancy: p.life_expectancy || 85, current_monthly_income: p.current_monthly_income, current_monthly_expenses: p.current_monthly_expenses, current_investments: p.current_investments, inflation_rate: p.inflation_rate, expected_return: p.expected_return, post_retirement_return: p.post_retirement_return || 7, use_age_glide_path: p.use_age_glide_path ?? false });
       } else {
         setTab('update');
       }
@@ -30,7 +30,7 @@ export default function RetirementPage() {
     try { const res: any = await api.calculate(form); setPlan({ ...res, exists: true }); setTab('overview'); } finally { setSaving(false); }
   };
 
-  const Field = ({ label, field, step = 1 }: { label: string; field: keyof typeof EMPTY; step?: number }) => (
+  const Field = ({ label, field, step = 1 }: { label: string; field: Exclude<keyof typeof EMPTY, 'use_age_glide_path'>; step?: number }) => (
     <div>
       <label className="input-label">{label}</label>
       <input type="number" step={step} className="input" value={form[field]} onChange={e => setForm(p => ({ ...p, [field]: parseFloat(e.target.value) || 0 }))} required />
@@ -90,6 +90,20 @@ export default function RetirementPage() {
             </div>
           )}
 
+          {plan.age_risk_profile && (
+            <div className="card border-indigo-500/20 bg-indigo-950/20 flex items-center justify-between flex-wrap gap-4">
+              <div>
+                <p className="text-xs text-indigo-400 font-semibold uppercase tracking-wider">Age-Based Risk Profile (Age {plan.age_risk_profile.age})</p>
+                <p className="text-sm text-white mt-1">
+                  Risk Appetite Score: <span className="font-bold text-indigo-400">{plan.age_risk_profile.risk_appetite_score}/100</span> ({plan.age_risk_profile.risk_label}) · Recommended Mix: <span className="font-semibold">{plan.age_risk_profile.target_allocation.equity_pct}% Equity / {plan.age_risk_profile.target_allocation.debt_pct}% Debt / {plan.age_risk_profile.target_allocation.gold_pct}% Gold</span>
+                </p>
+              </div>
+              <a href="/individual/personalized-plan" className="btn-secondary text-xs py-1.5 px-3">
+                Explore Glide Path →
+              </a>
+            </div>
+          )}
+
           <div className="card text-sm text-slate-400">
             <h3 className="font-medium text-white mb-2">Assumptions</h3>
             <ul className="list-disc pl-5 space-y-1">
@@ -120,6 +134,20 @@ export default function RetirementPage() {
               <Field label="Expected Return (%)" field="expected_return" step={0.1} />
               <Field label="Post-Retirement Return (%)" field="post_retirement_return" step={0.1} />
             </div>
+            <label className="flex items-center gap-3 p-3.5 rounded-xl bg-slate-800/60 border border-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.use_age_glide_path)}
+                onChange={(e) => setForm((p) => ({ ...p, use_age_glide_path: e.target.checked }))}
+                className="w-4 h-4 accent-indigo-500"
+              />
+              <div>
+                <p className="text-sm font-medium text-white">Use Age-Based Glide-Path Return</p>
+                <p className="text-xs text-slate-400">
+                  Automatically reduces equity exposure and expected return year-by-year as you get closer to retirement
+                </p>
+              </div>
+            </label>
             <div className="flex gap-3 justify-end pt-4 border-t border-slate-800">
               {plan?.exists && <button type="button" onClick={() => setTab('overview')} className="btn-secondary">Cancel</button>}
               <button type="submit" disabled={saving} className="btn-primary">{saving ? 'Calculating...' : 'Calculate Plan'}</button>

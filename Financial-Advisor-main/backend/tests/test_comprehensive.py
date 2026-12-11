@@ -519,3 +519,86 @@ class TestComprehensiveSuite(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(dec_res.status_code, 200)
             self.assertEqual(dec_res.json()["status"], "APPROVED")
+
+    async def test_merged_individual_features_and_ai_lab(self):
+        user = self._register_and_login("kedarmerge@example.com", name="Merged User")
+        headers = {"X-Access-Token": user["access_token"]}
+
+        # 1. Budgets & Savings Pots
+        b_res = self.client.post(
+            "/api/v1/individual/budgets/category",
+            json={"category": "FOOD", "monthly_limit": 12000.0},
+            headers=headers,
+        )
+        self.assertEqual(b_res.status_code, 200, b_res.text)
+        pot_res = self.client.post(
+            "/api/v1/individual/budgets/pots",
+            json={"name": "Emergency Vault", "target_amount": 100000.0, "current_amount": 15000.0},
+            headers=headers,
+        )
+        self.assertEqual(pot_res.status_code, 200, pot_res.text)
+        self.assertEqual(self.client.get("/api/v1/individual/budgets/", headers=headers).status_code, 200)
+
+        # 2. Net Worth & Subscriptions
+        nw_item = self.client.post(
+            "/api/v1/individual/net-worth/items",
+            json={"name": "HDFC Savings", "item_type": "ASSET", "category": "CASH", "amount": 250000.0},
+            headers=headers,
+        )
+        self.assertEqual(nw_item.status_code, 200, nw_item.text)
+        self.assertEqual(self.client.get("/api/v1/individual/net-worth/", headers=headers).status_code, 200)
+
+        sub_res = self.client.post(
+            "/api/v1/individual/subscriptions/",
+            json={
+                "name": "Netflix",
+                "category": "ENTERTAINMENT",
+                "amount": 649.0,
+                "billing_cycle": "MONTHLY",
+                "next_due_date": (datetime.utcnow() + timedelta(days=5)).isoformat(),
+            },
+            headers=headers,
+        )
+        self.assertEqual(sub_res.status_code, 200, sub_res.text)
+        self.assertEqual(self.client.get("/api/v1/individual/subscriptions/", headers=headers).status_code, 200)
+
+        # 3. Personalized Age-Based Plan & Simulations
+        plan_res = self.client.get("/api/v1/individual/plan/personalized?age=28", headers=headers)
+        self.assertEqual(plan_res.status_code, 200, plan_res.text)
+        self.assertIn("risk_appetite_score", plan_res.json())
+
+        sim_res = self.client.post(
+            "/api/v1/individual/simulations/run",
+            json={"monthly_sip": 20000.0, "years": 10, "expected_return_pct": 12.0, "runs": 200},
+            headers=headers,
+        )
+        self.assertEqual(sim_res.status_code, 200, sim_res.text)
+
+        # 4. AI Lab: NLP Parse, LangGraph Multi-Agent, MCP Manifest & Tool Call
+        nlp_res = self.client.post(
+            "/api/v1/individual/ai-lab/nlp/parse",
+            json={"text": "Spent 450 rs on Swiggy dinner via UPI yesterday"},
+            headers=headers,
+        )
+        self.assertEqual(nlp_res.status_code, 200, nlp_res.text)
+        self.assertEqual(nlp_res.json()["amount"], 450.0)
+        self.assertEqual(nlp_res.json()["category"], "FOOD")
+
+        lg_res = self.client.post(
+            "/api/v1/individual/ai-lab/langgraph/run",
+            json={"query": "Review my cashflow and portfolio risk", "focus_mode": "FULL"},
+            headers=headers,
+        )
+        self.assertEqual(lg_res.status_code, 200, lg_res.text)
+        self.assertGreaterEqual(len(lg_res.json()["execution_trace"]), 4)
+
+        mcp_man = self.client.get("/api/v1/individual/ai-lab/mcp/manifest", headers=headers)
+        self.assertEqual(mcp_man.status_code, 200, mcp_man.text)
+        self.assertGreaterEqual(len(mcp_man.json()["tools"]), 5)
+
+        mcp_call = self.client.post(
+            "/api/v1/individual/ai-lab/mcp/call",
+            json={"name": "parse_financial_nlp_command", "arguments": {"text": "Paid 2499 for Airtel WiFi bill"}},
+            headers=headers,
+        )
+        self.assertEqual(mcp_call.status_code, 200, mcp_call.text)

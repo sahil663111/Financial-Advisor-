@@ -14,8 +14,11 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     # AI
+    LLM_PROVIDER: str = "gemini"
+    LLM_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gemini-3.6-flash"
+    LLM_REASONING_EFFORT: Optional[str] = None
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_MODEL: str = "qwen/qwen3.8-27b:free"
 
