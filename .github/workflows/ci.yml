@@ -86,6 +86,7 @@ jobs:
       ENVIRONMENT: development
       MONGODB_URI: mongodb://127.0.0.1:27999
       MONGODB_DB_NAME: financial_advisor_e2e
+      MONGODB_SERVER_SELECTION_TIMEOUT_MS: "500"
       JWT_SECRET: ci-browser-e2e-jwt-secret-key-min-32-chars
       LLM_API_KEY: ""
       OPENROUTER_API_KEY: ""
@@ -114,8 +115,15 @@ jobs:
           CH_PID=$!
           trap "kill $CH_PID $FE_PID $BE_PID || true" EXIT
           for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8000/health >/dev/null && curl -fsS http://127.0.0.1:3011/login >/dev/null && curl -fsS http://127.0.0.1:9233/json/list | grep -q page; then
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:3011/login >/dev/null 2>&1 && (curl -fsS http://127.0.0.1:9233/json/list 2>/dev/null | grep -q page); then
               break
+            fi
+            if [ "$i" -eq 40 ]; then
+              echo "Services failed to become ready within 40s"
+              cat /tmp/be.log || true
+              cat /tmp/fe.log || true
+              cat /tmp/chrome.log || true
+              exit 1
             fi
             sleep 1
           done

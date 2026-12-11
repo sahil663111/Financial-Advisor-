@@ -63,16 +63,24 @@ class CreditScorer:
         self.production_activated: bool = False
         self._reg = GradientBoostingRegressor(n_estimators=80, max_depth=3, learning_rate=0.08, random_state=42)
         self._clf = GradientBoostingClassifier(n_estimators=80, max_depth=3, learning_rate=0.08, random_state=42)
+        self._baseline_vec = np.array([[95.0, 30.0, 0.25, 3.0, 0.0, 1.0]], dtype=float)
+        self._baseline_score: float = 0.0
+        self._fitted: bool = False
+
+    def _ensure_fitted(self) -> None:
+        if self._fitted:
+            return
         X, y_score, y_distress = _build_synthetic_credit_dataset()
         self._reg.fit(X, y_score)
         self._clf.fit(X, y_distress)
-        self._baseline_vec = np.array([[95.0, 30.0, 0.25, 3.0, 0.0, 1.0]], dtype=float)
         self._baseline_score = float(self._reg.predict(self._baseline_vec)[0])
+        self._fitted = True
 
     def fit_from_real_outcomes(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         """Retrain regressor & classifier when labeled real repayment/outcome rows (>= 30) are provided."""
         if len(records) < 30:
             return {"trained": False, "reason": "At least 30 labeled credit outcome records required."}
+        self._ensure_fitted()
         X_rows, y_scores, y_flags = [], [], []
         for r in records:
             inc = max(float(r.get("monthly_income") or 0.0), 1.0)
@@ -96,6 +104,7 @@ class CreditScorer:
         self.production_activated = True
         self.model_version = "gbdt-credit-v2-real"
         self._baseline_score = float(self._reg.predict(self._baseline_vec)[0])
+        self._fitted = True
         return {"trained": True, "samples": len(records), "model_version": self.model_version}
 
     def score(
@@ -108,6 +117,7 @@ class CreditScorer:
         num_credit_accounts: int,
         num_missed_payments: int,
     ) -> dict[str, Any]:
+        self._ensure_fitted()
         dti = min(1.5, monthly_emi / monthly_income) if monthly_income > 0 else 0.85
         lti = min(10.0, total_loans / (monthly_income * 12.0)) if monthly_income > 0 else 4.0
 

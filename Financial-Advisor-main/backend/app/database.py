@@ -1,3 +1,4 @@
+import os
 import motor.motor_asyncio
 from mongomock_motor import AsyncMongoMockClient
 from datetime import datetime
@@ -52,10 +53,12 @@ async def seed_local_demo_user():
 
 async def connect_to_mongodb():
     global client, db, is_mock_db
+    default_timeout_ms = 1500 if settings.ENVIRONMENT != "production" else 5000
+    timeout_ms = int(os.getenv("MONGODB_SERVER_SELECTION_TIMEOUT_MS", str(default_timeout_ms)))
     try:
         client = motor.motor_asyncio.AsyncIOMotorClient(
             settings.MONGODB_URI,
-            serverSelectionTimeoutMS=5000,
+            serverSelectionTimeoutMS=timeout_ms,
         )
         db = client[settings.MONGODB_DB_NAME]
 

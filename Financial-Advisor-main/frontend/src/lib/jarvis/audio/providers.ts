@@ -112,8 +112,10 @@ export class WebSpeechSTTProvider implements SpeechToTextProvider {
     rec.onerror = (ev) => {
       if (myGen !== this.generation) return;
       const code = ev.error || 'STT_ERROR';
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
+      if (code === 'not-allowed') {
         opts.onError('MIC_PERMISSION_DENIED', 'Microphone permission was denied. Enable mic access or continue in text mode.');
+      } else if (code === 'service-not-allowed') {
+        opts.onError('STT_SERVICE_UNAVAILABLE', 'Browser speech recognition service is unavailable here; continue with text input.');
       } else if (code !== 'aborted') {
         opts.onError(code.toUpperCase(), `Speech recognition issue (${code}).`);
       }

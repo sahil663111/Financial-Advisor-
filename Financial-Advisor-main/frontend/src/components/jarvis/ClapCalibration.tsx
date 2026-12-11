@@ -46,7 +46,9 @@ export default function ClapCalibration() {
   const [saving, setSaving] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(true);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
-  const isArmed = ['ARMING', 'ARMED', 'FIRST_CLAP', 'PAUSED', 'ACTIVATING', 'GREETING', 'LISTENING', 'SPEAKING'].includes(runtimeState);
+  const isArmed =
+    ['ARMING', 'ARMED', 'FIRST_CLAP', 'PAUSED', 'ACTIVATING', 'GREETING', 'LISTENING', 'SPEAKING'].includes(runtimeState) ||
+    (audioDiagnostics.trackState === 'live' && audioDiagnostics.contextState === 'running');
 
   const handleArm = async () => {
     if (!consentChecked) return;

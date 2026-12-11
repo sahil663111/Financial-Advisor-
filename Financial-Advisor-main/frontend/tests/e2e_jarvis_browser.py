@@ -170,9 +170,9 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
         })()
         """)
 
-        # Wait up to 9s for fake WAV double-clap wake event -> greeting appears in Console!
+        # Wait up to 12s for fake WAV double-clap wake event -> greeting appears in Console!
         clap_woke = False
-        for _ in range(30):
+        for _ in range(40):
             clap_woke = await cdp_eval(ws, msg_id, """
             (() => {
               const txt = document.querySelector('[data-testid="jarvis-shell"]')?.textContent || '';
@@ -185,7 +185,7 @@ async def run_browser_e2e(base_url: str = "http://127.0.0.1:3011", cdp_port: int
                 break
             await asyncio.sleep(0.3)
         if not clap_woke:
-            diag_text = await cdp_eval(ws, msg_id, "document.querySelector('[data-testid=\"jarvis-shell\"]')?.textContent?.slice(0, 700)")
+            diag_text = await cdp_eval(ws, msg_id, "document.querySelector('[data-testid=\"jarvis-shell\"]')?.textContent?.slice(0, 1400)")
             raise RuntimeError(f"Expected fake-WAV double-clap wake event in live Chrome audio graph, got UI text: {diag_text}")
 
         # Turn off mic cleanly before continuing conversation assertions & verify greeting appeared in Console

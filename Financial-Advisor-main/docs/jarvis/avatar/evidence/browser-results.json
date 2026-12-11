@@ -3,15 +3,11 @@
   "version": "Chrome/144.0.7559.133",
   "renderer": "Headless Chrome, software WebGL permitted",
   "data": "Synthetic account, real local API and in-memory DB",
+  "sustainSeconds": 10,
   "results": [
     {
       "flow": "Production human model render",
       "status": "PASS"
-    },
-    {
-      "flow": "Synthetic WAV through real mic graph, clap detector, wake adapter and greeting",
-      "status": "PASS",
-      "physical": false
     },
     {
       "flow": "Natural greeting, text-only, no laptop tool",
@@ -19,10 +15,6 @@
     },
     {
       "flow": "Advice response",
-      "status": "PASS"
-    },
-    {
-      "flow": "Real expense tool under explicit synthetic latency, live WORKING state",
       "status": "PASS"
     },
     {
@@ -50,6 +42,18 @@
       "status": "PASS"
     },
     {
+      "flow": "Human/orb/text switches preserve conversation",
+      "status": "PASS"
+    },
+    {
+      "flow": "Reduced-motion preference in real UI",
+      "status": "PASS"
+    },
+    {
+      "flow": "Real theme controls in both palettes",
+      "status": "PASS"
+    },
+    {
       "flow": "Actual WebGL context loss fallback",
       "status": "PASS"
     }
@@ -57,14 +61,40 @@
   "metrics": {
     "testid": "jarvis-avatar-canvas",
     "loaded": "true",
-    "frameMsP95": "50.10",
+    "frameMsP95": "33.50",
     "drawCalls": "10",
-    "renderMsP95": "1.10",
-    "frames": "3926",
+    "renderMsP95": "1.30",
+    "frames": "337",
     "triangles": "8456",
     "geometries": "9",
     "textures": "10",
-    "fps": "21.7"
+    "fps": "27.7"
   },
+  "assetLoads": [
+    {
+      "asset": "manifest.json",
+      "durationMs": 3.2000000029802322,
+      "transferBytes": 300,
+      "encodedBytes": 1433
+    },
+    {
+      "asset": "executive-assistant.glb",
+      "durationMs": 44.100000001490116,
+      "transferBytes": 300,
+      "encodedBytes": 4153008
+    },
+    {
+      "asset": "manifest.json",
+      "durationMs": 2.7999999970197678,
+      "transferBytes": 300,
+      "encodedBytes": 1433
+    },
+    {
+      "asset": "executive-assistant.glb",
+      "durationMs": 22.399999998509884,
+      "transferBytes": 300,
+      "encodedBytes": 4153008
+    }
+  ],
   "errors": []
 }

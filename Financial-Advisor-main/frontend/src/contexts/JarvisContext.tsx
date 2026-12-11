@@ -904,14 +904,30 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         submitCommand(finalText, 'voice', conf);
       },
       onError: (code, message) => {
-        if (code === 'MIC_PERMISSION_DENIED') {
+        const hasLiveStandby = Boolean(streamRef.current && audioCtxRef.current?.state === 'running');
+        if (code === 'MIC_PERMISSION_DENIED' && !hasLiveStandby) {
           setMicPermission('denied');
           activeConversationRef.current = false;
         }
         clapDetectorRef.current.setGated(false);
-        if (code === 'NO-SPEECH' && fromConversationLoop) {
+        clearInactivityTimer();
+        const nonFatalInLoop =
+          fromConversationLoop ||
+          hasLiveStandby ||
+          code === 'NO-SPEECH' ||
+          code === 'NETWORK' ||
+          code === 'AUDIO-CAPTURE' ||
+          code === 'STT_SERVICE_UNAVAILABLE' ||
+          code === 'LANGUAGE-NOT-SUPPORTED';
+        if (nonFatalInLoop) {
           activeConversationRef.current = false;
           returnToStandbyState();
+          if (!fromConversationLoop) {
+            setMessages((prev) => [
+              ...prev,
+              { id: `m_${Date.now()}_merr`, role: 'system', content: `${message} Use the text input below to command JARVIS.`, timestamp: new Date().toISOString() },
+            ]);
+          }
           return;
         }
         setRuntimeState('ERROR');

@@ -38,7 +38,14 @@ def _build_sme_risk_classifier() -> GradientBoostingClassifier:
     return clf
 
 
-_SME_RISK_CLF = _build_sme_risk_classifier()
+_SME_RISK_CLF: GradientBoostingClassifier | None = None
+
+
+def _get_sme_risk_classifier() -> GradientBoostingClassifier:
+    global _SME_RISK_CLF
+    if _SME_RISK_CLF is None:
+        _SME_RISK_CLF = _build_sme_risk_classifier()
+    return _SME_RISK_CLF
 
 
 async def calculate_credit_risk(org_id: str, db) -> CreditRiskResponse:
@@ -127,7 +134,7 @@ async def calculate_credit_risk(org_id: str, db) -> CreditRiskResponse:
         rec_days if rec_days is not None else 35.0,
         float(runway) if runway is not None else (12.0 if cash_bal > 0 else 2.0),
     ]], dtype=float)
-    ml_distress_prob = round(float(_SME_RISK_CLF.predict_proba(x_sme)[0, 1]), 3)
+    ml_distress_prob = round(float(_get_sme_risk_classifier().predict_proba(x_sme)[0, 1]), 3)
 
     # Light ML blend bounded so deterministic accounting ratios stay primary
     ml_adj = int(round((0.5 - ml_distress_prob) * 80))
