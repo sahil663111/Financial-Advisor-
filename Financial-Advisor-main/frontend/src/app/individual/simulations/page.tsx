@@ -44,15 +44,84 @@ const SHOCK_PRESETS: { label: string; shock: ShockItem }[] = [
   },
 ];
 
+interface SimulationParams {
+  current_age: number;
+  retirement_age: number;
+  life_expectancy: number;
+  current_corpus: number;
+  monthly_income: number;
+  monthly_expenses: number;
+  monthly_sip: number;
+  annual_sip_stepup_pct: number;
+  inflation_rate_pct: number;
+  risk_preference: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+  use_age_glide_path: boolean;
+  custom_equity_pct: number;
+  num_simulations: number;
+  shocks: ShockItem[];
+}
+
+interface FireMilestones {
+  safe_withdrawal_rate_pct: number;
+  corpus_multiplier: number;
+  lean_fire_target: number;
+  regular_fire_target: number;
+  fat_fire_target: number;
+  coast_fire_target: number;
+  coast_fire_achieved: boolean;
+  current_fire_progress_pct: number;
+  projected_fire_age: number | null;
+}
+
+interface SimulationResult {
+  success_probability_pct: number;
+  survived_paths: number;
+  simulations_run: number;
+  verdict: string;
+  median_ruin_age?: number | null;
+  corpus_at_retirement_real: { p10: number; p50: number; p90: number };
+  fire_milestones: FireMilestones;
+  protection_audit: {
+    recommended_term_cover: number;
+    recommended_health_cover: number;
+    wealth_to_monthly_burn_months: number;
+  };
+  fan_chart: Array<{ age: number; p10: number; p50: number; p90: number }>;
+}
+
+interface SavedScenario {
+  id: string;
+  name: string;
+  params: SimulationParams;
+  summary: {
+    success_probability_pct: number;
+    p10_retirement: number;
+    p50_retirement: number;
+    projected_fire_age: number | null;
+    shocks_count: number;
+  };
+}
+
+interface BaselineResponse {
+  baseline_params: Omit<SimulationParams, 'shocks'>;
+  data_status?: {
+    is_complete: boolean;
+    missing_profile_fields: string[];
+    assumptions_applied: string[];
+  };
+  simulation: SimulationResult;
+  saved_scenarios?: SavedScenario[];
+}
+
 export default function SimulationsPage() {
-  const [params, setParams] = useState<any>({
+  const [params, setParams] = useState<SimulationParams>({
     current_age: 32,
     retirement_age: 52,
     life_expectancy: 85,
-    current_corpus: 1_500_000,
-    monthly_income: 120_000,
-    monthly_expenses: 55_000,
-    monthly_sip: 45_000,
+    current_corpus: 0,
+    monthly_income: 0,
+    monthly_expenses: 0,
+    monthly_sip: 0,
     annual_sip_stepup_pct: 8,
     inflation_rate_pct: 6,
     risk_preference: 'MODERATE',
@@ -62,8 +131,13 @@ export default function SimulationsPage() {
     shocks: [] as ShockItem[],
   });
 
-  const [sim, setSim] = useState<any>(null);
-  const [savedScenarios, setSavedScenarios] = useState<any[]>([]);
+  const [sim, setSim] = useState<SimulationResult | null>(null);
+  const [dataStatus, setDataStatus] = useState<{
+    is_complete: boolean;
+    missing_profile_fields: string[];
+    assumptions_applied: string[];
+  } | null>(null);
+  const [savedScenarios, setSavedScenarios] = useState<SavedScenario[]>([]);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
   const [scenarioName, setScenarioName] = useState('');
@@ -72,20 +146,37 @@ export default function SimulationsPage() {
   const loadBaseline = useCallback(async () => {
     setLoading(true);
     try {
-      const res: any = await simApi.baseline();
+      const res = (await simApi.baseline()) as unknown as BaselineResponse;
       setParams({ ...res.baseline_params, shocks: [] });
+      setDataStatus(res.data_status || null);
       setSim(res.simulation);
       setSavedScenarios(res.saved_scenarios || []);
     } catch {}
     setLoading(false);
   }, []);
 
-  useEffect(() => { loadBaseline(); }, [loadBaseline]);
+  useEffect(() => {
+    let active = true;
+    (simApi.baseline() as Promise<unknown>)
+      .then((raw) => {
+        if (!active) return;
+        const res = raw as BaselineResponse;
+        setParams({ ...res.baseline_params, shocks: [] });
+        setDataStatus(res.data_status || null);
+        setSim(res.simulation);
+        setSavedScenarios(res.saved_scenarios || []);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
 
   const executeRun = async (nextParams = params) => {
     setRunning(true);
     try {
-      const res = await simApi.run(nextParams);
+      const res = (await simApi.run(nextParams as unknown as Parameters<typeof simApi.run>[0])) as unknown as SimulationResult;
       setSim(res);
     } finally {
       setRunning(false);
@@ -101,7 +192,7 @@ export default function SimulationsPage() {
   const removeShock = (idx: number) => {
     const next = {
       ...params,
-      shocks: (params.shocks || []).filter((_: any, i: number) => i !== idx),
+      shocks: (params.shocks || []).filter((_: ShockItem, i: number) => i !== idx),
     };
     setParams(next);
     executeRun(next);
@@ -112,7 +203,10 @@ export default function SimulationsPage() {
     if (!scenarioName.trim() || saving) return;
     setSaving(true);
     try {
-      const saved = await simApi.saveScenario(scenarioName.trim(), params);
+      const saved = (await simApi.saveScenario(
+        scenarioName.trim(),
+        params as unknown as Parameters<typeof simApi.saveScenario>[1],
+      )) as unknown as SavedScenario;
       setSavedScenarios((prev) => [saved, ...prev]);
       setScenarioName('');
     } finally {
@@ -164,6 +258,26 @@ export default function SimulationsPage() {
           </button>
         </div>
       </div>
+
+      {/* Data Completeness / Explicit Assumptions Banner */}
+      {dataStatus && (!dataStatus.is_complete || dataStatus.assumptions_applied.length > 0) && (
+        <div className="card border border-amber-500/30 bg-amber-950/20 space-y-1.5 py-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+            <AlertTriangle size={15} /> Real Financial Data Incomplete — Missing Fields Default to ₹0
+          </div>
+          {dataStatus.missing_profile_fields.length > 0 && (
+            <p className="text-xs text-slate-300">
+              Missing records: <span className="font-mono text-amber-200">{dataStatus.missing_profile_fields.join(', ')}</span>.
+              Add entries under Income, Expenses, Investments, or Profile/Retirement Plan for personalized accuracy.
+            </p>
+          )}
+          {dataStatus.assumptions_applied.length > 0 && (
+            <ul className="list-disc pl-4 text-[11px] text-slate-400 space-y-0.5">
+              {dataStatus.assumptions_applied.map((a, i) => <li key={i}>{a}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Verdict Banner */}
       <div className={`card border flex items-center gap-3 py-3.5 ${
@@ -254,7 +368,7 @@ export default function SimulationsPage() {
             <div>
               <label className="input-label">Monthly Expenses (₹)</label>
               <input
-                type="number" min={5000} step={1000}
+                type="number" min={0} step={1000}
                 className="input text-sm"
                 value={params.monthly_expenses}
                 onChange={(e) => setParams({ ...params, monthly_expenses: Number(e.target.value) })}
@@ -365,7 +479,7 @@ export default function SimulationsPage() {
                   />
                   <Tooltip
                     contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: 12, fontSize: 12 }}
-                    formatter={(val: any, name: any) => [formatINR(Number(val)), name]}
+                    formatter={(val, name) => [formatINR(Number(val ?? 0)), String(name ?? '')]}
                     labelFormatter={(age) => `Age ${age}`}
                   />
                   <Legend wrapperStyle={{ fontSize: 12 }} />

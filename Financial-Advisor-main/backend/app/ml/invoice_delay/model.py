@@ -185,6 +185,16 @@ def train_and_evaluate(
         )
     }
 
+    training_feature_stats = {
+        "amount_mean": round(float(train_df["amount"].mean()), 2),
+        "amount_std": round(float(train_df["amount"].std(ddof=0) or 1.0), 2),
+        "terms_mean": round(float(train_df["payment_terms_days"].mean()), 2),
+        "terms_std": round(float(train_df["payment_terms_days"].std(ddof=0) or 1.0), 2),
+        "delay_mean": round(float(np.mean(y_train_delay)), 2),
+        "delay_std": round(float(np.std(y_train_delay) or 1.0), 2),
+        "late_rate": round(float(np.mean(y_train_late)), 4),
+    }
+
     metrics = {
         "model_name": "invoice_payment_delay_gbdt",
         "model_version": "gbdt-delay-v1",
@@ -203,6 +213,7 @@ def train_and_evaluate(
         "late_roc_auc": roc_auc,
         "median_baseline_delay_days": round(median_baseline, 2),
         "feature_importances": importances,
+        "training_feature_stats": training_feature_stats,
         "disclaimer": (
             "Synthetic demonstration pipeline only — not validated on real customer invoices."
             if training_source == "synthetic"
@@ -227,7 +238,14 @@ def save_synthetic_artifact(bundle: dict[str, Any], metrics: dict[str, Any]) -> 
 
 def load_synthetic_artifact() -> Optional[dict[str, Any]]:
     if SYNTHETIC_MODEL_PATH.exists():
-        return joblib.load(SYNTHETIC_MODEL_PATH)
+        try:
+            bundle = joblib.load(SYNTHETIC_MODEL_PATH)
+            metrics = bundle.get("metrics") or {} if isinstance(bundle, dict) else {}
+            if "training_feature_stats" not in metrics:
+                return None
+            return bundle
+        except Exception:
+            return None
     return None
 
 

@@ -59,11 +59,14 @@ class TestComprehensiveSuite(unittest.IsolatedAsyncioTestCase):
         database_mod.db = self.db
         database_mod.client = self.mock_client
         _FAILED_LOGINS.clear()
+        self._prev_overrides = dict(app.dependency_overrides)
+        app.dependency_overrides.clear()
         app.dependency_overrides[get_db] = lambda: self.db
         self.client = TestClient(app)
 
     async def asyncTearDown(self):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(self._prev_overrides)
 
     def _register_and_login(self, email: str, password: str = "StrongPass@123", name: str = "Test User"):
         res = self.client.post(

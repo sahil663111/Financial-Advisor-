@@ -12,6 +12,7 @@ Connects Individual Finance, Business CFO ML (forecasting, invoice payment-delay
 credit risk, stress testing), and Personal-Business Financial Twin intelligence
 into a single orchestrated graph with node-by-node execution tracing.
 """
+import re
 import time
 from typing import Any, Literal, Optional, TypedDict
 
@@ -46,6 +47,7 @@ from app.business.ml.invoice_delay_service import predict_open_invoices
 from app.business.ml.credit_risk_service import calculate_credit_risk
 from app.business.ml.stress_service import run_business_stress_test
 from app.business.ml.schemas import StressTestRequest
+from app.business.organizations.schemas import ROLE_PERMISSIONS
 from app.twin.service import simulate_financial_twin
 from app.twin.schemas import TwinSimulateRequest
 from app.utils.llm import generate_text, is_gemini_provider, strip_think_tags
@@ -79,16 +81,120 @@ def _record_step(state: AdvisorState, node: str, status: str, t0: float, summary
     return trace
 
 
-async def _resolve_user_org_id(user_id: str, requested_org_id: Optional[str]) -> Optional[str]:
+async def _resolve_user_org_context(
+    user_id: str,
+    requested_org_id: Optional[str],
+    required_permission: str = "access_ai_cfo",
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Resolve and RBAC-authorize a user's organization for agent workflows.
+    Never falls back to another org when an explicit `requested_org_id` is invalid or unauthorized.
+    Returns `(org_id, role, error_code)`.
+    """
     db = get_db()
     if db is None:
-        return None
-    if requested_org_id and ObjectId.is_valid(requested_org_id):
-        member = await db.org_members.find_one({"org_id": requested_org_id, "user_id": user_id})
-        if member:
-            return requested_org_id
-    member = await db.org_members.find_one({"user_id": user_id})
-    return str(member["org_id"]) if member else None
+        return None, None, "DB_UNAVAILABLE"
+
+    if requested_org_id is not None and str(requested_org_id).strip() != "":
+        req_id = str(requested_org_id).strip()
+        if not ObjectId.is_valid(req_id):
+            return None, None, "INVALID_ORG_ID"
+        org = await db.organizations.find_one({"_id": ObjectId(req_id), "is_active": True})
+        if not org:
+            return None, None, "ORG_NOT_FOUND"
+        member = await db.org_members.find_one({"org_id": req_id, "user_id": user_id})
+        if not member:
+            return None, None, "UNAUTHORIZED_ORG"
+        role = member.get("role", "")
+        if required_permission and required_permission not in ROLE_PERMISSIONS.get(role, set()):
+            return None, role, "PERMISSION_DENIED"
+        return req_id, role, None
+
+    # No explicit org_id requested -> pick the first active org where user holds required permission
+    cursor = db.org_members.find({"user_id": user_id})
+    has_any_membership = False
+    async for member in cursor:
+        has_any_membership = True
+        role = member.get("role", "")
+        if required_permission and required_permission not in ROLE_PERMISSIONS.get(role, set()):
+            continue
+        oid = str(member["org_id"])
+        if ObjectId.is_valid(oid):
+            org = await db.organizations.find_one({"_id": ObjectId(oid), "is_active": True})
+            if org:
+                return oid, role, None
+
+    if has_any_membership:
+        return None, None, "PERMISSION_DENIED"
+    return None, None, "NO_ORGANIZATION"
+
+
+def _parse_inr_number(num_str: str, suffix: str | None) -> float:
+    val = float(num_str.replace(",", ""))
+    suf = (suffix or "").lower()
+    if suf in ("k", "thousand"):
+        val *= 1_000.0
+    elif suf in ("l", "lac", "lakh", "lakhs"):
+        val *= 100_000.0
+    elif suf in ("cr", "crore", "crores"):
+        val *= 10_000_000.0
+    return val
+
+
+def _extract_twin_query_params(query: str, org_id: str) -> TwinSimulateRequest:
+    """
+    Extract owner withdrawal, new hire cost, horizon months, revenue shock, and invoice delay
+    parameters from a natural-language query so Financial Twin runs reflect the asked scenario.
+    """
+    q = query.strip()
+    withdrawal = 50_000.0
+    hire_cost = 0.0
+    revenue_shock_pct = 0.0
+    invoice_delay_extra_days = 0
+    personal_shock = 0.0
+    horizon_months = 6
+
+    amt_group = r"(?:₹|rs\.?|inr)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|thousand|l|lac|lakh|lakhs|cr|crore|crores)?"
+
+    m_draw = re.search(
+        rf"(?:withdraw(?:al)?|draw|take out|salary|pay myself)\s+(?:of|around|about|up to)?\s*{amt_group}",
+        q,
+        re.I,
+    )
+    if m_draw:
+        withdrawal = _parse_inr_number(m_draw.group(1), m_draw.group(2))
+
+    m_hire = re.search(
+        rf"(?:hire|hiring|new employee|recruit|staff)\s+(?:\w+\s+){{0,3}}?(?:at|for|of|salary)?\s*{amt_group}",
+        q,
+        re.I,
+    )
+    if m_hire:
+        hire_cost = _parse_inr_number(m_hire.group(1), m_hire.group(2))
+
+    m_rev = re.search(r"(-?\d+(?:\.\d+)?)\s*%\s*(?:revenue|sales|income)?\s*(?:drop|fall|decline|dip|shock|cut)", q, re.I)
+    if m_rev:
+        pct = abs(float(m_rev.group(1)))
+        revenue_shock_pct = max(-80.0, min(50.0, -pct))
+
+    m_delay = re.search(r"(\d+)\s*(?:days?|d)\s*(?:extra\s+)?(?:delay|late|overdue)", q, re.I)
+    if m_delay:
+        invoice_delay_extra_days = max(0, min(90, int(m_delay.group(1))))
+
+    m_months = re.search(r"(\d+)\s*months?", q, re.I)
+    if m_months:
+        horizon_months = max(3, min(12, int(m_months.group(1))))
+
+    return TwinSimulateRequest(
+        org_id=org_id,
+        proposed_owner_withdrawal_monthly=max(0.0, round(withdrawal, 2)),
+        proposed_new_hire_monthly=max(0.0, round(hire_cost, 2)),
+        revenue_shock_pct=revenue_shock_pct,
+        invoice_delay_extra_days=invoice_delay_extra_days,
+        personal_expense_shock_monthly=personal_shock,
+        horizon_months=horizon_months,
+        create_proposals=False,
+    )
 
 
 async def router_node(state: AdvisorState) -> dict[str, Any]:
@@ -207,10 +313,17 @@ async def tax_credit_agent(state: AdvisorState) -> dict[str, Any]:
 async def business_cfo_agent(state: AdvisorState) -> dict[str, Any]:
     t0 = time.perf_counter()
     db = get_db()
-    org_id = await _resolve_user_org_id(state["user_id"], state.get("org_id"))
+    org_id, role, err = await _resolve_user_org_context(
+        state["user_id"], state.get("org_id"), required_permission="access_ai_cfo"
+    )
     if not org_id or db is None:
-        report = {"available": False, "note": "No authorized business organization linked to this user."}
-        trace = _record_step(state, "business_cfo_agent", "skipped", t0, "No authorized organization found")
+        status = "forbidden" if err in ("UNAUTHORIZED_ORG", "PERMISSION_DENIED") else "skipped"
+        report = {
+            "available": False,
+            "error": err or "NO_ORGANIZATION",
+            "note": f"Business CFO access denied or unavailable ({err or 'NO_ORGANIZATION'}).",
+        }
+        trace = _record_step(state, "business_cfo_agent", status, t0, f"Org access {status}: {err}")
         return {"business_report": report, "execution_trace": trace}
 
     summary = await tool_get_financial_summary(org_id)
@@ -222,6 +335,7 @@ async def business_cfo_agent(state: AdvisorState) -> dict[str, Any]:
     report = {
         "available": True,
         "org_id": org_id,
+        "role": role,
         "cash_balance_inr": summary.get("current_cash_balance_inr", 0),
         "net_profit_inr": summary.get("net_profit_inr", 0),
         "credit_risk_score": credit_risk.score,
@@ -247,10 +361,17 @@ async def financial_twin_agent(state: AdvisorState) -> dict[str, Any]:
     t0 = time.perf_counter()
     db = get_db()
     uid = state["user_id"]
-    org_id = await _resolve_user_org_id(uid, state.get("org_id"))
+    org_id, role, err = await _resolve_user_org_context(
+        uid, state.get("org_id"), required_permission="access_ai_cfo"
+    )
     if not org_id or db is None:
-        report = {"available": False, "note": "No organization available for Financial Twin simulation."}
-        trace = _record_step(state, "financial_twin_agent", "skipped", t0, "No organization available")
+        status = "forbidden" if err in ("UNAUTHORIZED_ORG", "PERMISSION_DENIED") else "skipped"
+        report = {
+            "available": False,
+            "error": err or "NO_ORGANIZATION",
+            "note": f"Financial Twin organization access unavailable ({err or 'NO_ORGANIZATION'}).",
+        }
+        trace = _record_step(state, "financial_twin_agent", status, t0, f"Org access {status}: {err}")
         return {"twin_report": report, "execution_trace": trace}
 
     link = await db.twin_links.find_one({"user_id": uid, "org_id": org_id, "is_active": True})
@@ -259,14 +380,19 @@ async def financial_twin_agent(state: AdvisorState) -> dict[str, Any]:
         trace = _record_step(state, "financial_twin_agent", "skipped", t0, "Twin link not authorized")
         return {"twin_report": report, "execution_trace": trace}
 
-    sim = await simulate_financial_twin(
-        uid,
-        TwinSimulateRequest(org_id=org_id, create_proposals=False),
-        db,
-    )
+    twin_req = _extract_twin_query_params(state.get("query", ""), org_id)
+    sim = await simulate_financial_twin(uid, twin_req, db)
     report = {
         "available": True,
         "org_id": org_id,
+        "role": role,
+        "scenario_params": {
+            "proposed_owner_withdrawal_monthly": twin_req.proposed_owner_withdrawal_monthly,
+            "proposed_new_hire_monthly": twin_req.proposed_new_hire_monthly,
+            "revenue_shock_pct": twin_req.revenue_shock_pct,
+            "invoice_delay_extra_days": twin_req.invoice_delay_extra_days,
+            "horizon_months": twin_req.horizon_months,
+        },
         "verdict": sim["verdict"],
         "verdict_summary": sim["verdict_summary"],
         "safe_withdrawal_recommended": sim["safe_withdrawal_recommended"],
@@ -279,7 +405,12 @@ async def financial_twin_agent(state: AdvisorState) -> dict[str, Any]:
         "financial_twin_agent",
         "completed",
         t0,
-        f"Twin Verdict: {report['verdict']} (Safe Draw: ₹{report['safe_withdrawal_recommended']:,.0f}/mo)",
+        (
+            f"Twin Verdict: {report['verdict']} "
+            f"(Asked Draw: ₹{twin_req.proposed_owner_withdrawal_monthly:,.0f}/mo, "
+            f"Hire: ₹{twin_req.proposed_new_hire_monthly:,.0f}/mo, "
+            f"Safe Draw: ₹{report['safe_withdrawal_recommended']:,.0f}/mo)"
+        ),
     )
     return {"twin_report": report, "execution_trace": trace}
 

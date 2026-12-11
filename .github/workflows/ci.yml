@@ -1,0 +1,70 @@
+name: AI Financial OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Backend Dependencies, Pytest & NLP Benchmark
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Financial-Advisor-main/backend
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            Financial-Advisor-main/backend/requirements.txt
+            Financial-Advisor-main/backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip check
+
+      - name: Run full pytest suite
+        env:
+          ENVIRONMENT: development
+          JWT_SECRET: ci-test-jwt-secret-key-min-32-chars-long
+        run: pytest tests/ -v
+
+      - name: Run 660-case NLP benchmark
+        run: python scripts/eval_nlp_500.py
+
+  frontend:
+    name: Frontend Tests, Lint, TypeScript & Next Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Financial-Advisor-main/frontend
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: Financial-Advisor-main/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: node --test tests/utils.test.mjs
+
+      - name: Run ESLint on core lab, security & simulation pages
+        run: npx eslint src/app/individual/ai-lab/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx src/app/layout.tsx
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Next.js production build
+        run: npm run build

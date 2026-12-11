@@ -90,10 +90,10 @@ def _extract_amount(text: str) -> tuple[float | None, tuple[int, int] | None]:
             score += 3
         if val >= 50:
             score += 1
-        # Avoid mistaking "Nifty 50" or "2 days ago"
-        after = text[m.end():m.end() + 10].lower()
+        # Avoid mistaking "Nifty 50" or duration units like "2 days ago" / "3 months"
+        after = text[m.end():m.end() + 12].lower()
         before = text[max(0, m.start() - 8):m.start()].lower()
-        if "nifty" in before or after.strip().startswith(("day", "days", "month", "year")):
+        if "nifty" in before or re.match(r"^\s*(?:days?|months?|years?)\b", after):
             continue
         if suffix in ("k", "thousand"):
             val *= 1_000
@@ -245,8 +245,20 @@ _EVAL_BENCHMARK = [
 ]
 
 
-def evaluate_nlp_pipeline(feedback_rows: list[dict] | None = None) -> dict[str, Any]:
-    """Run deterministic accuracy benchmark on the integrated NLP + ML classifier pipeline."""
+def evaluate_nlp_pipeline(feedback_rows: list[dict] | None = None, extended: bool = False) -> dict[str, Any]:
+    """Run deterministic evaluation benchmark on the integrated NLP + ML classifier pipeline."""
+    from app.individual.ai_lab.nlp_benchmark import build_independent_nlp_dataset, run_benchmark
+
+    if extended:
+        full_dataset = build_independent_nlp_dataset()
+        metrics = run_benchmark(parse_financial_text, feedback_rows=feedback_rows, cases=full_dataset)
+        return {
+            **metrics,
+            "benchmark_mode": "extended_independent_660",
+            "feedback_samples_loaded": len(feedback_rows or []),
+            "classifier_version": _BASE_CLASSIFIER.model_version,
+        }
+
     correct_cat = 0
     cat_total = 0
     correct_amt = 0
@@ -278,6 +290,7 @@ def evaluate_nlp_pipeline(feedback_rows: list[dict] | None = None) -> dict[str, 
 
     n = len(_EVAL_BENCHMARK)
     return {
+        "benchmark_mode": "quick_regression",
         "benchmark_cases": n,
         "amount_accuracy": round(correct_amt / n, 3),
         "intent_accuracy": round(correct_intent / n, 3),

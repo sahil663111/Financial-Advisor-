@@ -7,6 +7,7 @@ and is also queried directly by the in-app MCP Explorer endpoints.
 """
 import asyncio
 import json
+import os
 from typing import Optional
 
 import inspect
@@ -91,20 +92,41 @@ from app.individual.ai_lab.nlp_engine import parse_financial_text
 mcp = MCPServer("ai-financial-os-individual")
 
 
-async def _resolve_user_id(user_email: str = "demo@financialos.in") -> str:
+def _get_authorized_mcp_email() -> Optional[str]:
+    val = os.getenv("MCP_AUTHORIZED_USER_EMAIL", "").strip().lower()
+    return val or None
+
+
+async def _resolve_user_id(user_email: Optional[str] = None) -> str:
+    authorized_email = _get_authorized_mcp_email()
+    requested = (user_email or "").strip().lower()
+
+    if authorized_email:
+        if requested and requested != authorized_email:
+            raise PermissionError(
+                f"MCP stdio caller is scoped to '{authorized_email}' and cannot access '{user_email}'."
+            )
+        target_email = authorized_email
+    else:
+        if not requested:
+            raise ValueError(
+                "user_email is required when MCP_AUTHORIZED_USER_EMAIL is not configured."
+            )
+        target_email = requested
+
     db = get_db()
     if db is None:
         await connect_to_mongodb()
         db = get_db()
-    user = await db.users.find_one({"email": user_email.lower()})
+    user = await db.users.find_one({"email": target_email})
     if not user:
-        raise ValueError(f"User with email '{user_email}' not found")
+        raise ValueError(f"User with email '{target_email}' not found")
     return str(user["_id"])
 
 
 @mcp.tool()
-async def get_individual_financial_summary(user_email: str = "demo@financialos.in") -> str:
-    """Get monthly income, expenses, savings rate, portfolio value, and credit score for an individual user."""
+async def get_individual_financial_summary(user_email: Optional[str] = None) -> str:
+    """Get monthly income, expenses, savings rate, portfolio value, and credit score for the authorized individual user."""
     uid = await _resolve_user_id(user_email)
     data = await get_financial_summary(uid)
     return json.dumps(data, indent=2, default=str)
@@ -112,7 +134,7 @@ async def get_individual_financial_summary(user_email: str = "demo@financialos.i
 
 @mcp.tool()
 async def get_age_based_glide_path_plan(
-    user_email: str = "demo@financialos.in",
+    user_email: Optional[str] = None,
     age: Optional[int] = None,
 ) -> str:
     """Compute age-based decaying risk score, target Equity/Debt/Gold mix, and personalized suggestions."""
@@ -122,7 +144,7 @@ async def get_age_based_glide_path_plan(
 
 
 @mcp.tool()
-async def get_budgets_and_pots(user_email: str = "demo@financialos.in") -> str:
+async def get_budgets_and_pots(user_email: Optional[str] = None) -> str:
     """Fetch live monthly category budget utilization and Jupiter-style savings pots."""
     uid = await _resolve_user_id(user_email)
     data = await get_budgets_and_pots_summary(uid)
@@ -130,7 +152,7 @@ async def get_budgets_and_pots(user_email: str = "demo@financialos.in") -> str:
 
 
 @mcp.tool()
-async def get_recurring_subscriptions(user_email: str = "demo@financialos.in") -> str:
+async def get_recurring_subscriptions(user_email: Optional[str] = None) -> str:
     """Fetch active recurring bills, subscriptions, monthly burn, and upcoming due dates."""
     uid = await _resolve_user_id(user_email)
     data = await get_subscriptions_summary(uid)
@@ -138,7 +160,7 @@ async def get_recurring_subscriptions(user_email: str = "demo@financialos.in") -
 
 
 @mcp.tool()
-async def get_portfolio_holdings(user_email: str = "demo@financialos.in") -> str:
+async def get_portfolio_holdings(user_email: Optional[str] = None) -> str:
     """Fetch individual investment holdings, total P&L, and returns."""
     uid = await _resolve_user_id(user_email)
     data = await get_investments(uid)

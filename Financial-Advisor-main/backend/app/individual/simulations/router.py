@@ -29,10 +29,10 @@ class MonteCarloRequest(BaseModel):
     current_age: int = Field(32, ge=18, le=75)
     retirement_age: int = Field(55, ge=25, le=80)
     life_expectancy: int = Field(85, ge=55, le=100)
-    current_corpus: float = Field(1_500_000.0, ge=0.0)
-    monthly_income: float = Field(120_000.0, ge=0.0)
-    monthly_expenses: float = Field(55_000.0, ge=1000.0)
-    monthly_sip: float = Field(45_000.0, ge=0.0)
+    current_corpus: float = Field(0.0, ge=0.0)
+    monthly_income: float = Field(0.0, ge=0.0)
+    monthly_expenses: float = Field(0.0, ge=0.0)
+    monthly_sip: float = Field(0.0, ge=0.0)
     annual_sip_stepup_pct: float = Field(8.0, ge=0.0, le=35.0)
     inflation_rate_pct: float = Field(6.0, ge=1.0, le=15.0)
     risk_preference: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "MODERATE"
@@ -47,7 +47,7 @@ class SaveScenarioRequest(BaseModel):
     params: MonteCarloRequest
 
 
-async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
+async def _build_user_baseline(user_id: str, db) -> tuple[dict[str, Any], dict[str, Any]]:
     summary = await get_financial_summary(user_id)
     profile = await db.profiles.find_one({"user_id": user_id}) or {}
     ret_plan = await db.retirement_plans.find_one({"user_id": user_id}) or {}
@@ -59,44 +59,70 @@ async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
         if item.get("is_liquid", True):
             liquid_assets += float(item.get("amount", 0.0))
 
-    monthly_inc = float(
-        summary.get("monthly_income_inr")
-        or ret_plan.get("current_monthly_income")
-        or legacy_profile.get("monthly_income")
-        or 120_000.0
-    )
-    monthly_exp = float(
-        summary.get("monthly_expenses_inr")
-        or ret_plan.get("current_monthly_expenses")
-        or legacy_profile.get("monthly_expenses")
-        or 55_000.0
-    )
-    if monthly_exp < 5_000:
-        monthly_exp = max(25_000.0, monthly_inc * 0.45)
+    raw_inc = summary.get("monthly_income_inr")
+    if not raw_inc:
+        raw_inc = ret_plan.get("current_monthly_income") or legacy_profile.get("monthly_income") or 0.0
+    monthly_inc = round(float(raw_inc), 0)
+
+    raw_exp = summary.get("monthly_expenses_inr")
+    if not raw_exp:
+        raw_exp = ret_plan.get("current_monthly_expenses") or legacy_profile.get("monthly_expenses") or 0.0
+    monthly_exp = round(float(raw_exp), 0)
 
     portfolio_val = float(summary.get("portfolio_value_inr") or 0.0)
     current_corpus = round(portfolio_val + liquid_assets, 0)
-    if current_corpus <= 0:
-        current_corpus = 1_200_000.0
 
-    monthly_sip = round(max(10_000.0, max(0.0, monthly_inc - monthly_exp) * 0.75), 0)
+    raw_sip = ret_plan.get("monthly_savings")
+    if raw_sip is None and monthly_inc > monthly_exp:
+        raw_sip = (monthly_inc - monthly_exp) * 0.75
+    monthly_sip = round(max(0.0, float(raw_sip or 0.0)), 0)
 
     dob_age = compute_age_from_dob(profile.get("date_of_birth"))
-    age = int(ret_plan.get("current_age") or dob_age or legacy_profile.get("age") or 32)
-    retirement_age = int(ret_plan.get("retirement_age") or legacy_profile.get("retirement_age") or max(age + 15, 55))
+    raw_age = ret_plan.get("current_age") or dob_age or legacy_profile.get("age")
+    age = int(raw_age) if raw_age is not None else 30
+
+    raw_ret_age = ret_plan.get("retirement_age") or legacy_profile.get("retirement_age")
+    retirement_age = int(raw_ret_age) if raw_ret_age is not None else max(age + 15, 55)
     if retirement_age <= age:
         retirement_age = min(80, age + 10)
+
     risk_pref = str(profile.get("risk_profile") or legacy_profile.get("risk_preference") or "MODERATE").upper()
     if risk_pref not in ("CONSERVATIVE", "MODERATE", "AGGRESSIVE"):
         risk_pref = "MODERATE"
 
-    return {
+    missing_fields: list[str] = []
+    assumptions: list[str] = []
+    if monthly_inc <= 0:
+        missing_fields.append("monthly_income")
+    if monthly_exp <= 0:
+        missing_fields.append("monthly_expenses")
+    if current_corpus <= 0:
+        missing_fields.append("investment_or_liquid_corpus")
+    if raw_age is None:
+        missing_fields.append("date_of_birth_or_age")
+        assumptions.append("Using age 30 as a planning placeholder because date_of_birth / retirement age is unset.")
+    if raw_ret_age is None:
+        assumptions.append(f"Using target retirement age {min(retirement_age, 65)} because no retirement plan is saved.")
+    if monthly_sip <= 0 and monthly_inc > 0:
+        assumptions.append("Estimated monthly SIP is ₹0 because no surplus or retirement savings rate is configured.")
+
+    data_status = {
+        "has_income_data": monthly_inc > 0,
+        "has_expense_data": monthly_exp > 0,
+        "has_corpus_data": current_corpus > 0,
+        "has_age_data": raw_age is not None,
+        "is_complete": len(missing_fields) == 0,
+        "missing_profile_fields": missing_fields,
+        "assumptions_applied": assumptions,
+    }
+
+    baseline_params = {
         "current_age": age,
         "retirement_age": min(retirement_age, 65),
         "life_expectancy": 85,
         "current_corpus": current_corpus,
-        "monthly_income": round(monthly_inc, 0),
-        "monthly_expenses": round(monthly_exp, 0),
+        "monthly_income": monthly_inc,
+        "monthly_expenses": monthly_exp,
         "monthly_sip": monthly_sip,
         "annual_sip_stepup_pct": 8.0,
         "inflation_rate_pct": 6.0,
@@ -105,6 +131,7 @@ async def _build_user_baseline(user_id: str, db) -> dict[str, Any]:
         "custom_equity_pct": 65.0,
         "num_simulations": 600,
     }
+    return baseline_params, data_status
 
 
 @router.get("/baseline")
@@ -114,7 +141,7 @@ async def get_simulation_baseline(
 ):
     """Hydrate Monte Carlo FIRE & Stress Lab from user's real MongoDB financials + saved scenarios."""
     user_id = current_user["_id"]
-    baseline_params = await _build_user_baseline(user_id, db)
+    baseline_params, data_status = await _build_user_baseline(user_id, db)
     sim = run_monte_carlo_simulation(**baseline_params)
 
     scenarios = []
@@ -129,6 +156,7 @@ async def get_simulation_baseline(
 
     return {
         "baseline_params": baseline_params,
+        "data_status": data_status,
         "simulation": sim,
         "saved_scenarios": scenarios,
     }

@@ -129,6 +129,7 @@ async def run_langgraph(
 
 @router.get("/eval")
 async def evaluate_ai_lab(
+    extended: bool = False,
     current_user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
@@ -138,7 +139,7 @@ async def evaluate_ai_lab(
             {"user_id": current_user["_id"]}
         ).sort("created_at", -1).limit(200)
     ]
-    return evaluate_nlp_pipeline(feedback_rows=feedback_rows)
+    return evaluate_nlp_pipeline(feedback_rows=feedback_rows, extended=extended)
 
 
 @router.get("/mcp/manifest")
