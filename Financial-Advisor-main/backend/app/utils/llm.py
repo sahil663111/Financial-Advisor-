@@ -146,14 +146,28 @@ async def run_chat_with_tools(
         max_calls: Maximum tool-calling rounds before forcing a final answer.
     """
     if is_gemini_provider():
-        return await _run_gemini_chat(
-            system_prompt=system_prompt,
-            history=history,
-            user_message=user_message,
-            tool_definitions=tool_definitions,
-            tool_executor=tool_executor,
-            max_calls=max_calls,
-        )
+        try:
+            return await _run_gemini_chat(
+                system_prompt=system_prompt,
+                history=history,
+                user_message=user_message,
+                tool_definitions=tool_definitions,
+                tool_executor=tool_executor,
+                max_calls=max_calls,
+            )
+        except Exception:
+            if settings.LMSTUDIO_FALLBACK_URL and AsyncOpenAI is not None:
+                return await _run_openai_chat(
+                    system_prompt=system_prompt,
+                    history=history,
+                    user_message=user_message,
+                    tool_definitions=tool_definitions,
+                    tool_executor=tool_executor,
+                    max_calls=max_calls,
+                    base_url_override=settings.LMSTUDIO_FALLBACK_URL,
+                    model_override=settings.LMSTUDIO_FALLBACK_MODEL,
+                )
+            raise
     return await _run_openai_chat(
         system_prompt=system_prompt,
         history=history,
@@ -193,6 +207,8 @@ async def _run_openai_chat(
     tool_definitions: list[dict[str, Any]],
     tool_executor: ToolExecutor,
     max_calls: int,
+    base_url_override: Optional[str] = None,
+    model_override: Optional[str] = None,
 ) -> str:
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for msg in history:
@@ -244,11 +260,16 @@ async def _run_openai_chat(
         )
         return strip_think_tags(final_data["choices"][0]["message"].get("content") or "")
 
-    client = _get_openai_client()
+    client = (
+        AsyncOpenAI(base_url=base_url_override, api_key="lm-studio", timeout=60.0)
+        if base_url_override
+        else _get_openai_client()
+    )
+    active_model = model_override or settings.LLM_MODEL
 
     for _ in range(max_calls):
         kwargs: dict[str, Any] = {
-            "model": settings.LLM_MODEL,
+            "model": active_model,
             "messages": messages,
         }
         if settings.LLM_REASONING_EFFORT:
@@ -587,6 +608,17 @@ async def generate_text(prompt: str, system_prompt: Optional[str] = None) -> str
         resp = await client.chat.completions.create(**kwargs)
         return strip_think_tags(resp.choices[0].message.content or "")
     except Exception:
+        if is_gemini_provider() and settings.LMSTUDIO_FALLBACK_URL:
+            try:
+                data = await _httpx_openai_chat_completion(
+                    settings.LMSTUDIO_FALLBACK_URL,
+                    "lm-studio",
+                    settings.LMSTUDIO_FALLBACK_MODEL,
+                    messages,
+                )
+                return strip_think_tags(data["choices"][0]["message"].get("content") or "")
+            except Exception:
+                pass
         if settings.OPENROUTER_API_KEY:
             data = await _httpx_openai_chat_completion(
                 "https://openrouter.ai/api/v1",

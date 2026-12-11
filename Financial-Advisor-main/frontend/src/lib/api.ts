@@ -329,6 +329,12 @@ export const ai = {
   conversations: () => request('/individual/ai/conversations'),
   createConversation: () => request('/individual/ai/conversations', { method: 'POST' }),
   messages: (conversationId: string) => request(`/individual/ai/conversations/${conversationId}/messages`),
+  avatarContext: () => request<{ user?: { name?: string; email?: string }; snapshot?: Record<string, unknown>; personalized_greeting: string }>('/individual/ai/avatar-context'),
+  avatarChat: (payload: { message: string; history?: { role: string; content: string }[]; language_id?: string; language_instruction?: string }) =>
+    request<{ reply: string; mode: string }>('/individual/ai/avatar-chat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   sendMessage: async (conversationId: string, content: string, onChunk: (chunk: string) => void): Promise<void> => {
     const token = tokenStore.get();

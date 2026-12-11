@@ -13,7 +13,7 @@ import {
   ShoppingCart, BarChart3, LogOut, Menu, X, Briefcase, Wallet,
   Compass, Repeat, Landmark, Calculator, Palette, Eye, EyeOff,
   Search, PanelLeftClose, PanelLeftOpen, Plus, Sparkles, Check,
-  Boxes, Activity, Sun, Moon, GitMerge, ShieldCheck
+  Boxes, Activity, Sun, Moon, GitMerge, ShieldCheck, Mic
 } from 'lucide-react';
 
 const INDIVIDUAL_NAV = [
@@ -64,6 +64,7 @@ const INDIVIDUAL_NAV = [
       { href: '/individual/financial-health', icon: Heart,       label: 'Financial Health' },
       { href: '/individual/twin',             icon: GitMerge,    label: 'Financial Twin' },
       { href: '/individual/ai-advisor',       icon: Bot,         label: 'AI Advisor' },
+      { href: '/individual/avatar',           icon: Mic,         label: '3D Financial Avatar' },
       { href: '/individual/ai-lab',           icon: Boxes,       label: 'AI, MCP & 3D Lab' },
       { href: '/individual/security',         icon: ShieldCheck, label: 'Security & Sessions' },
     ],
@@ -78,6 +79,7 @@ const RAIL_SHORTCUTS = [
   { href: '/individual/investments/portfolio', icon: PieChart,        label: 'Portfolio' },
   { href: '/individual/personalized-plan',     icon: Compass,         label: 'Age-Based Plan' },
   { href: '/individual/simulations',           icon: Activity,        label: 'FIRE & Stress Lab' },
+  { href: '/individual/avatar',                icon: Mic,             label: '3D Financial Avatar' },
   { href: '/individual/ai-lab',                icon: Boxes,           label: 'AI, MCP & 3D Lab' },
 ];
 

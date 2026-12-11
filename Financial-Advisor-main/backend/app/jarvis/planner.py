@@ -53,6 +53,7 @@ _PAGE_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
     (("financial health", "health score"), "financial_health"),
     (("financial twin", "twin page"), "twin"),
     (("ai lab", "3d lab", "mcp"), "ai_lab"),
+    (("3d avatar", "financial avatar", "talking avatar", "avatar"), "avatar"),
     (("ai advisor",), "ai_advisor"),
     (("security", "sessions"), "security"),
     (("business dashboard", "company dashboard"), "business_dashboard"),

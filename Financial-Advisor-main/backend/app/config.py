@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "gemini-3.6-flash"
     LLM_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     LLM_REASONING_EFFORT: Optional[str] = None
+    LMSTUDIO_FALLBACK_URL: str = "http://127.0.0.1:1234/v1"
+    LMSTUDIO_FALLBACK_MODEL: str = "qwen_qwen3.5-4b.gguf"
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_MODEL: str = "qwen/qwen3.8-27b:free"
 
