@@ -254,8 +254,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
           }, controller.signal, ready);
         } catch { /* Existing command response/replay remains available offline. */ }
         if (!controller.signal.aborted) await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, 1500);
-          controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          const finish = () => { clearTimeout(timer); controller.signal.removeEventListener('abort', finish); resolve(); };
+          const timer = setTimeout(finish, 1500);
+          controller.signal.addEventListener('abort', finish, { once: true });
         });
       }
     };
@@ -628,17 +629,34 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }), [pathname, activeOrgId, selectedRecord, frontendFilters]);
 
   const executeUIActions = useCallback(async (runId: string, actions: UIActionDirective[]) => {
+    const session = sessionGeneration.current;
     let activeKey = inferPageKey(pathnameRef.current);
     let verified = true;
     for (const act of actions) {
+      if (session !== sessionGeneration.current) return false;
       const explicitKey = typeof act.params?.page_key === 'string' && act.params.page_key ? act.params.page_key : '';
       const targetKey = explicitKey || activeKey;
       const needsAdapter = ['ui.set_filter', 'ui.set_date_range', 'ui.open_modal', 'ui.fill_form', 'ui.refresh'].includes(act.tool);
       if (needsAdapter && targetKey && !adaptersRef.current.get(targetKey)) {
         await waitForAdapter(targetKey);
       }
+      if (session !== sessionGeneration.current) return false;
       const res = await dispatchUIAction(act, {
         navigate: (url, expectedPath) => waitForRoute(url, expectedPath),
+        showChart: async (params) => {
+          if (params.chart_type !== 'bar' || typeof params.title !== 'string' || params.title.length > 200 || !Array.isArray(params.data) || params.data.length > 60 || !Array.isArray(params.series) || params.series.length > 6) return false;
+          const chart = params as unknown as JarvisChartSpec;
+          if (!chart.data.every(row => row && typeof row === 'object' && Object.values(row).every(v => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v))))) return false;
+          const id = `chart_${act.action_id}`;
+          setMessages(prev => prev.some(message => message.id === id) ? prev : [...prev, { id, role: 'assistant', content: '', charts: [chart], run_id: runId, timestamp: new Date().toISOString() }]);
+          const deadline = performance.now() + 2500;
+          while (performance.now() < deadline && session === sessionGeneration.current) {
+            const chartElement = document.getElementById(id);
+            if (chartElement?.querySelector('svg.recharts-surface')) return true;
+            await new Promise(resolve => setTimeout(resolve, 40));
+          }
+          return false;
+        },
         setTheme: (mode, accent) => {
           if (mode) setColorMode(mode);
           if (accent) setAccent(accent as AccentTheme);
@@ -661,6 +679,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         getAdapter: (k) => adaptersRef.current.get(k || targetKey),
         activePageKey: targetKey,
       });
+      if (session !== sessionGeneration.current) return false;
       if (act.tool === 'ui.navigate' && res.status === 'SUCCEEDED' && explicitKey) {
         activeKey = explicitKey;
       }
@@ -686,7 +705,11 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   ) => {
     const cleaned = text.trim();
     if (!cleaned || !userRef.current) return;
+    ttsRef.current?.stop();
+    speechGeneration.current++;
+    sttRef.current?.stopListening();
     const session = sessionGeneration.current;
+    present({ type: 'interrupt' });
     present({ type: 'conversation', value: 'thinking' });
     const command = ++commandGeneration.current;
 
@@ -752,6 +775,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         setRuntimeState('EXECUTING');
         uiVerified = await executeUIActions(run.run_id, run.ui_actions);
       }
+      if (session !== sessionGeneration.current || command !== commandGeneration.current) return;
 
       if (run.pending_approvals?.length) {
         const latestApps = await jarvisApi.getApprovals().catch(() => run.pending_approvals);
@@ -775,7 +799,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         content: displayText,
         run_id: run.run_id,
         timestamp: new Date().toISOString(),
-        charts: run.charts as JarvisChartSpec[],
+        charts: run.ui_actions.some(action => action.tool === 'ui.show_chart') ? [] : run.charts as JarvisChartSpec[],
         step_results: run.step_results as JarvisStepResult[],
         status: uiVerified ? run.status : 'FAILED',
       };
@@ -825,6 +849,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   ]);
 
   const stopSpeechAndMic = useCallback(() => {
+    present({ type: 'interrupt' });
     clearInactivityTimer();
     activeConversationRef.current = false;
     ttsRef.current?.stop();
@@ -838,6 +863,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
   const startPushToTalk = useCallback((fromConversationLoop = false) => {
     if (!userRef.current) return;
+    if (!fromConversationLoop) present({ type: 'interrupt' });
     // Barge-in: stop active TTS & wake-word before opening single STT instance
     ttsRef.current?.stop();
     speechGeneration.current++;
@@ -870,7 +896,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     present({ type: 'conversation', value: 'listening' });
     sttRef.current.startListening({
       language: prefsRef.current.language || 'en-IN',
-      onInterim: (t) => setInterimTranscript(t),
+      onInterim: (t) => { present({ type: 'interrupt' }); setInterimTranscript(t); },
       onFinal: (finalText, conf) => {
         clearInactivityTimer();
         setInterimTranscript('');
@@ -1430,10 +1456,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       if (runId) present({ type: 'outcome', runId, status: 'FAILED' });
       return;
     }
-    const summary = String((res.result || {}).summary || 'Approved action has been saved.');
+    let summary = String((res.result || {}).summary || 'Approved action has been saved.');
     const actions = ((res.result || {}).ui_actions || []) as UIActionDirective[];
     if (actions.length && res.approval?.run_id) {
-      await executeUIActions(res.approval.run_id, actions);
+      const verified = await executeUIActions(res.approval.run_id, actions);
+      if (session !== sessionGeneration.current) return;
+      if (!verified) summary += ' The record was committed, but the interface update could not be verified.';
     }
     if (runId) present({ type: 'outcome', runId, status: 'COMPLETED' });
     setMessages((prev) => [
@@ -1450,10 +1478,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, [approvals, executeUIActions, returnToStandbyState, speakAndThen, startPushToTalk]);
 
   const cancelActiveRun = useCallback(async () => {
+    const session = sessionGeneration.current;
     stopSpeechAndMic();
     if (!activeRunId) return;
     try {
       const res = await jarvisApi.cancelRun(activeRunId);
+      if (session !== sessionGeneration.current) return;
       present({ type: 'outcome', runId: activeRunId, status: res.status });
       setApprovals((prev) => prev.filter((a) => a.run_id !== activeRunId));
       setMessages((prev) => [

@@ -123,7 +123,9 @@ async def stream_run_events(
         finally:
             unsubscribe_run(run_id, q)
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(_gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+    })
 
 
 @router.get("/events")
@@ -146,7 +148,9 @@ async def stream_user_events(
         finally:
             unsubscribe_user(user_id, q)
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(_gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+    })
 
 
 @router.websocket("/ws")

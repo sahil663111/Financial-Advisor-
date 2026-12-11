@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Preserve canonical FastAPI collection URLs through the same-origin proxy.
+  skipTrailingSlashRedirect: true,
   async rewrites() {
     return [
       // Forward with trailing slash directly (avoids 307 redirect cookie loss)

@@ -1,0 +1,73 @@
+
+> frontend@0.1.0 build
+> next build
+
+▲ Next.js 16.3.4 (Turbopack)
+- Environments: .env.local
+✓ Running next.config.ts took 1932ms
+
+  Creating an optimized production build ...
+✓ Compiled successfully in 41s
+  Running TypeScript ...
+  Finished TypeScript in 51s ...
+  Collecting page data using 7 workers ...
+  Generating static pages using 7 workers (0/50) ...
+  Generating static pages using 7 workers (12/50) 
+  Generating static pages using 7 workers (24/50) 
+  Generating static pages using 7 workers (37/50) 
+✓ Generating static pages using 7 workers (50/50) in 4.5s
+  Finalizing page optimization ...
+
+Route (app)
+┌ ○ /
+├ ○ /_not-found
+├ ○ /business/accounting
+├ ○ /business/accounting/journal
+├ ○ /business/accounting/ledger
+├ ○ /business/accounting/trial-balance
+├ ○ /business/ai-cfo
+├ ○ /business/budgets
+├ ○ /business/cashflow
+├ ○ /business/credit
+├ ○ /business/customers
+├ ○ /business/dashboard
+├ ○ /business/employees
+├ ○ /business/expenses
+├ ○ /business/gst
+├ ○ /business/health
+├ ○ /business/intelligence
+├ ○ /business/invoices
+├ ○ /business/payables
+├ ○ /business/payroll
+├ ○ /business/profile
+├ ○ /business/receivables
+├ ○ /business/reports
+├ ○ /business/settings
+├ ○ /business/tax
+├ ○ /business/vendors
+├ ○ /individual/ai-advisor
+├ ○ /individual/ai-lab
+├ ○ /individual/budgets
+├ ○ /individual/calculators
+├ ○ /individual/credit
+├ ○ /individual/dashboard
+├ ○ /individual/expenses
+├ ○ /individual/expenses/analytics
+├ ○ /individual/financial-health
+├ ○ /individual/goals
+├ ○ /individual/income
+├ ○ /individual/investments/performance
+├ ○ /individual/investments/portfolio
+├ ○ /individual/net-worth
+├ ○ /individual/personalized-plan
+├ ○ /individual/retirement
+├ ○ /individual/security
+├ ○ /individual/simulations
+├ ○ /individual/subscriptions
+├ ○ /individual/tax
+├ ○ /individual/twin
+└ ○ /login
+
+
+○  (Static)  prerendered as static content
+

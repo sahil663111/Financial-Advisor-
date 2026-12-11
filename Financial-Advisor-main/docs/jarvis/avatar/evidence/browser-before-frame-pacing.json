@@ -1,0 +1,70 @@
+{
+  "status": "PASS",
+  "version": "Chrome/144.0.7559.133",
+  "renderer": "Headless Chrome, software WebGL permitted",
+  "data": "Synthetic account, real local API and in-memory DB",
+  "results": [
+    {
+      "flow": "Production human model render",
+      "status": "PASS"
+    },
+    {
+      "flow": "Synthetic WAV through real mic graph, clap detector, wake adapter and greeting",
+      "status": "PASS",
+      "physical": false
+    },
+    {
+      "flow": "Natural greeting, text-only, no laptop tool",
+      "status": "PASS"
+    },
+    {
+      "flow": "Advice response",
+      "status": "PASS"
+    },
+    {
+      "flow": "Real expense tool under explicit synthetic latency, live WORKING state",
+      "status": "PASS"
+    },
+    {
+      "flow": "Conversational follow-up",
+      "status": "PASS"
+    },
+    {
+      "flow": "Actual navigation and filter",
+      "status": "PASS"
+    },
+    {
+      "flow": "Mutation proposal pauses avatar",
+      "status": "PASS"
+    },
+    {
+      "flow": "Actual approval and commit response",
+      "status": "PASS"
+    },
+    {
+      "flow": "Committed expense read back exactly once",
+      "status": "PASS"
+    },
+    {
+      "flow": "360px and 1920px responsive panel",
+      "status": "PASS"
+    },
+    {
+      "flow": "Actual WebGL context loss fallback",
+      "status": "PASS"
+    }
+  ],
+  "metrics": {
+    "testid": "jarvis-avatar-canvas",
+    "loaded": "true",
+    "frameMsP95": "50.10",
+    "drawCalls": "10",
+    "renderMsP95": "1.10",
+    "frames": "3926",
+    "triangles": "8456",
+    "geometries": "9",
+    "textures": "10",
+    "fps": "21.7"
+  },
+  "errors": []
+}

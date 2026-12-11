@@ -1,9 +1,10 @@
 // Offline, deterministic authoring: MIT Rocketbox mesh + original baked gestures/desk.
-// Usage: node scripts/build-jarvis-assets.mjs path/to/rocketbox-business-male-06.vrm
+// Usage: node scripts/build-jarvis-assets.mjs path/to/rocketbox-business-male-01.vrm
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import * as T from 'three';
-const source = process.argv[2] || 'scripts/rocketbox-source/rocketbox-business-male-06.vrm';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+const source = process.argv[2] || 'scripts/rocketbox-source/rocketbox-business-male-01.vrm';
 const bytes = fs.readFileSync(source);
 const g = JSON.parse(bytes.subarray(20, 20 + bytes.readUInt32LE(12)).toString());
 const binOffset = 20 + bytes.readUInt32LE(12);
@@ -45,16 +46,18 @@ function node(name, translation = [0,0,0], parent) {
 }
 function material(name, color, metal=0) { return g.materials.push({name,pbrMetallicRoughness:{baseColorFactor:[...new T.Color(color).toArray(),1],metallicFactor:metal,roughnessFactor:.65}})-1; }
 const aluminum=material('Laptop graphite','#242B34',.6), keys=material('Keyboard','#101724'), screen=material('Screen — no financial data','#12404b'), deskMat=material('Desk navy','#17263D');
-function box(name, size, position, mat, parent) {
-  const geom = new T.BoxGeometry(...size);
+function geometryNode(name, geom, position, mat, parent) {
   const attributes = {POSITION:accessor(geom.attributes.position.array,'VEC3'),NORMAL:accessor(geom.attributes.normal.array,'VEC3')};
   const mesh = g.meshes.push({name,primitives:[{attributes,indices:accessor(new Uint16Array(geom.index.array),'SCALAR',5123),material:mat}]})-1;
   const id=node(name,position,parent); g.nodes[id].mesh=mesh; geom.dispose(); return id;
 }
-const desk = box('deskRest',[1.18,.045,.67],[0,1.0,-.39],deskMat);
+function box(name, size, position, mat, parent) { return geometryNode(name,new T.BoxGeometry(...size),position,mat,parent); }
+box('deskRest',[1.18,.045,.67],[0,1.0,-.39],deskMat);
 const laptop = node('Laptop',[0,1.035,-.43]);
 box('LaptopBase',[.52,.024,.34],[0,0,0],aluminum,laptop);
-for (let row=0;row<4;row++) for(let col=0;col<12;col++) box(`key_${row}_${col}`,[.031,.006,.025],[(col-5.5)*.039,.016,-.025-row*.031],keys,laptop);
+const keyParts=[];
+for (let row=0;row<4;row++) for(let col=0;col<12;col++) keyParts.push(new T.BoxGeometry(.031,.006,.025).translate((col-5.5)*.039,.016,-.025-row*.031));
+geometryNode('Keyboard',mergeGeometries(keyParts),[0,0,0],keys,laptop);keyParts.forEach(p=>p.dispose());
 box('touchpad',[.14,.003,.06],[0,.014,.1],keys,laptop);
 const hinge=node('laptopLidPivot',[0,.012,-.17],laptop);
 box('Lid',[.52,.015,.34],[0,0,.17],aluminum,hinge);

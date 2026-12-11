@@ -1,0 +1,80 @@
+TAP version 13
+# Subtest: Frame cap carries RAF rounding forward instead of dropping to 20 FPS
+ok 1 - Frame cap carries RAF rounding forward instead of dropping to 20 FPS
+  ---
+  duration_ms: 2.9415
+  ...
+# Subtest: A01 actual GLB, integrity, clips, anchors, morphs and bounded manifest
+ok 2 - A01 actual GLB, integrity, clips, anchors, morphs and bounded manifest
+  ---
+  duration_ms: 60.2122
+  ...
+# Subtest: A02/A03/A04 wake dedup, calibration ignored, interruptible greeting
+ok 3 - A02/A03/A04 wake dedup, calibration ignored, interruptible greeting
+  ---
+  duration_ms: 0.9519
+  ...
+# Subtest: A05/A06/A07 actual speech IDs, stale end, text-only silence
+ok 4 - A05/A06/A07 actual speech IDs, stale end, text-only silence
+  ---
+  duration_ms: 3.5206
+  ...
+# Subtest: A08/A09/A10/A11 cancelled planned run and approval/failure are not success
+ok 5 - A08/A09/A10/A11 cancelled planned run and approval/failure are not success
+  ---
+  duration_ms: 1.3914
+  ...
+# Subtest: A12 receipts gate success; QUEUED, unsupported and failed outcomes never pass
+ok 6 - A12 receipts gate success; QUEUED, unsupported and failed outcomes never pass
+  ---
+  duration_ms: 7.0852
+  ...
+# Subtest: A13/A16/A24 duplicate, replay and old runs cannot hijack current presentation
+ok 7 - A13/A16/A24 duplicate, replay and old runs cannot hijack current presentation
+  ---
+  duration_ms: 0.7403
+  ...
+# Subtest: A20/A23/A27 logout clears session, unsafe presentation metadata inert, conversation does not type
+ok 8 - A20/A23/A27 logout clears session, unsafe presentation metadata inert, conversation does not type
+  ---
+  duration_ms: 1.2781
+  ...
+# Subtest: A14/A15/A17/A28/A29 real mixer, wave, laptop opening, pause, fast cancel, silent lips, disposal
+ok 9 - A14/A15/A17/A28/A29 real mixer, wave, laptop opening, pause, fast cancel, silent lips, disposal
+  ---
+  duration_ms: 254.6427
+  ...
+# Subtest: DoubleClapDetector synthetic PCM suite handles all edge cases cleanly
+ok 10 - DoubleClapDetector synthetic PCM suite handles all edge cases cleanly
+  ---
+  duration_ms: 361.3075
+  ...
+# Subtest: DoubleClapDetector V2: quiet mic, calibration analyzer, seq monotonic guard & wake-word parser
+ok 11 - DoubleClapDetector V2: quiet mic, calibration analyzer, seq monotonic guard & wake-word parser
+  ---
+  duration_ms: 204.9225
+  ...
+# Subtest: UI Action Dispatcher enforces route allowlists, adapter readiness, fillForm, highlight & safe downloads
+ok 12 - UI Action Dispatcher enforces route allowlists, adapter readiness, fillForm, highlight & safe downloads
+  ---
+  duration_ms: 91.4958
+  ...
+# Subtest: formatINR formats Indian currency and compact lakhs/crores accurately
+ok 13 - formatINR formats Indian currency and compact lakhs/crores accurately
+  ---
+  duration_ms: 568.238
+  ...
+# Subtest: API client avoids sending Content-Type header on bodyless GET requests
+ok 14 - API client avoids sending Content-Type header on bodyless GET requests
+  ---
+  duration_ms: 12.6164
+  ...
+1..14
+# tests 14
+# suites 0
+# pass 14
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1595.4711

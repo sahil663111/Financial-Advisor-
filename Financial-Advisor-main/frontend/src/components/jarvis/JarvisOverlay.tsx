@@ -7,6 +7,7 @@ import { useJarvis } from '@/contexts/JarvisContext';
 import JarvisOrb from './JarvisOrb';
 import ClapCalibration from './ClapCalibration';
 import JarvisAvatarPanel from './avatar/JarvisAvatarPanel';
+import './avatar/avatar.css';
 import { formatINR } from '@/lib/utils';
 import {
   BarChart,
@@ -219,7 +220,7 @@ export default function JarvisOverlay() {
 
                     {/* Rendered Charts */}
                     {m.charts && m.charts.length > 0 && m.charts.map((c, ci) => (
-                      <div key={ci} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
+                      <div key={ci} id={m.id} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
                         <p className="text-[11px] font-semibold text-cyan-300">{c.title}</p>
                         <div className="h-36 w-full">
                           <ResponsiveContainer width="100%" height="100%">

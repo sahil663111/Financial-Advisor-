@@ -2,9 +2,9 @@
   "version": 1,
   "model": "/assets/jarvis/executive-assistant.glb",
   "license": "/assets/jarvis/LICENSE-Rocketbox.md",
-  "sourceSHA256": "2d679e477dc8dae30cffc653b51fcf98c8cda3323f4b784c8ba82dee94a78765",
-  "sha256": "2cc90b97e6832ea3e9c85a11bed0b78909cb1e23ddf4d782d7fe14bd032a93ad",
-  "bytes": 7779420,
+  "sourceSHA256": "937af826a225c393bfb7877c3a6913b8b32c5d4848bf65fdd1a63e840afeabba",
+  "sha256": "94aa3c8bc505960636471bc20d431ac25421b39c6f0f28d97ffc4ea1284fe5da",
+  "bytes": 9797700,
   "quality": "licensed human base; locally authored motion, visual review required",
   "axes": "meters, Y up, -Z forward; scene rotated PI at runtime",
   "rig": {
@@ -215,6 +215,6 @@
     "laptop": true,
     "pointAtChart": false
   },
-  "triangles": 7586,
-  "textures": 4
+  "triangles": 8071,
+  "textures": 5
 }

@@ -17,7 +17,7 @@ export interface DispatcherDeps {
   navigate: (url: string, expectedPath: string) => Promise<boolean> | boolean;
   setTheme?: (mode?: 'light' | 'dark', accent?: string) => Promise<boolean> | boolean;
   setPrivacy?: (enabled: boolean) => Promise<boolean> | boolean;
-  showChart?: (chart: Record<string, unknown>) => boolean;
+  showChart?: (chart: Record<string, unknown>) => Promise<boolean> | boolean;
   downloadReport?: (url: string, filename: string) => Promise<boolean>;
   closeOverlay?: () => boolean;
   disarmMic?: () => boolean;
@@ -130,7 +130,7 @@ export async function dispatchUIAction(
     if (!deps.showChart) {
       return { status: 'UNSUPPORTED', detail: 'Chart renderer not registered' };
     }
-    const ok = deps.showChart(params);
+    const ok = await deps.showChart(params);
     return ok
       ? { status: 'SUCCEEDED', detail: `Rendered chart '${String(params.title || 'Comparison')}'` }
       : { status: 'FAILED', detail: 'Chart data rejected' };

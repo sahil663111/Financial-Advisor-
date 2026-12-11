@@ -15,19 +15,25 @@ function load(name) {
  if(cache.has(name))return cache.get(name);
  const filename=path.join(base,'src/lib/jarvis/avatar',name+'.ts');
  const js=ts.transpileModule(fs.readFileSync(filename,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
- const module={exports:{}};
- new vm.Script(`(function(require,module,exports){${js}\n})`).runInThisContext()(id=>id.startsWith('.')?load(id.replace('./','')):id==='three'?THREE:require(id),module,module.exports);
- cache.set(name,module.exports);return module.exports;
+ const compiled={exports:{}};
+ new vm.Script(`(function(require,module,exports){${js}\n})`).runInThisContext()(id=>id.startsWith('.')?load(id.replace('./','')):id==='three'?THREE:require(id),compiled,compiled.exports);
+ cache.set(name,compiled.exports);return compiled.exports;
 }
 const {avatarReducer:reduce,initialAvatarState:initial,avatarPhase:phase}=load('state');
 const {validateManifest,validateGLB,validateLoadedAsset}=load('assets');
-const {AvatarDirector,seededRandom}=load('director');
+const {AvatarDirector,seededRandom,nextFrameTime}=load('director');
 const manifest=JSON.parse(fs.readFileSync(path.join(base,'public/assets/jarvis/manifest.json')));
 const raw=fs.readFileSync(path.join(base,'public/assets/jarvis/executive-assistant.glb'));
 const arrayBuffer=b=>b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength);
 const event=(type,seq=1,payload={},run_id='run_a')=>({type:'event',event:{version:1,type,seq,payload,run_id,timestamp:'2026-12-11T00:00:00Z'}});
 const started=()=>reduce(initial,event('run.started'));
 const run=(status='COMPLETED',extras={})=>({run_id:'run_a',status,step_results:[],ui_actions:[],pending_approvals:[],...extras});
+
+test('Frame cap carries RAF rounding forward instead of dropping to 20 FPS',()=>{
+ let previous=0,count=0;
+ for(let frame=1;frame<=600;frame++){const next=nextFrameTime(frame*(1000/60)+(frame%3)*.05,previous,30);if(next!==null){count++;previous=next;}}
+ assert.ok(count>=299 && count<=301,`30 FPS over ten seconds; got ${count}`);
+});
 
 test('A01 actual GLB, integrity, clips, anchors, morphs and bounded manifest',()=>{
  validateManifest(manifest);validateGLB(arrayBuffer(raw));
@@ -73,7 +79,7 @@ test('A13/A16/A24 duplicate, replay and old runs cannot hijack current presentat
  s=reduce(s,event('run.started',1,{},'run_b'));assert.equal(s.runId,'run_b');
  assert.equal(reduce(s,event('run.completed',3,{status:'COMPLETED'})).runId,'run_b');
  assert.strictEqual(reduce(s,{type:'snapshot',run:run()}),s);
- s=reduce(s,{type:'snapshot',run:run('COMPLETED',{run_id:'run_b'})});
+ s=reduce(s,{type:'snapshot',run:run('COMPLETED',{run_id:'run_b',step_results:[{status:'SUCCEEDED'}]})});
  assert.equal(reduce(s,event('run.started',2,{},'run_b')).task,'succeeded');
 });
 test('A20/A23/A27 logout clears session, unsafe presentation metadata inert, conversation does not type',()=>{

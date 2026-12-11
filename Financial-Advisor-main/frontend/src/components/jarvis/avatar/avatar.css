@@ -1,0 +1,11 @@
+/* The global light palette changes text utility classes. Keep the HUD surfaces
+   in the same palette so those text colors remain readable. */
+html[data-theme="light"] [data-testid="jarvis-shell"] section {
+  background: #fff;
+  color: #17263d;
+}
+html[data-theme="light"] [data-testid="jarvis-shell"] header,
+html[data-theme="light"] [data-testid="jarvis-shell"] nav,
+html[data-theme="light"] [data-testid="jarvis-shell"] form {
+  background: #f4f6f8;
+}

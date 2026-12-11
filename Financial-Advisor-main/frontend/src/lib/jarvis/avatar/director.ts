@@ -5,6 +5,11 @@ import type { AvatarManifest } from './assets';
 export type Quality = 'auto' | 'low' | 'medium' | 'high';
 export interface Appearance { quality: Quality; reducedMotion: boolean; intensity: number; neutral: boolean }
 export function seededRandom(seed: number) { return () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }; }
+/** Carry fractional RAF time forward; resetting to now undershoots 30 FPS at 60 Hz. */
+export function nextFrameTime(now: number, previous: number, fps: number): number | null {
+  const interval=1000/fps,elapsed=now-previous;
+  return elapsed+.5<interval ? null : previous+Math.max(1,Math.floor((elapsed+.5)/interval))*interval;
+}
 
 /** One mixer owns the body. Face and prop are separate channels, never authorizing work. */
 export class AvatarDirector {
@@ -55,7 +60,7 @@ export class AvatarDirector {
       // Remount/reconnect restores pose without replaying historical greetings.
       if(state.activationId && nowMs-state.activationAt<1200 && !settings.reducedMotion) {this.play('greet_wave',false);this.waveUntil=this.time+1.8;}
     }
-    if(['LISTENING','RECOVERING','WAITING_APPROVAL','CLARIFYING'].includes(phase))this.waveUntil=0;
+    if(state.interrupted || ['RECOVERING','WAITING_APPROVAL','CLARIFYING'].includes(phase))this.waveUntil=0;
     const waving=this.time<this.waveUntil;
     if(!waving) {
       const base=phase==='WAITING_APPROVAL'?'approval_wait':phase==='LISTENING'?'listen_idle':phase==='THINKING'?'think_idle':phase==='CLARIFYING'?'gesture_question':phase==='RECOVERING'?'concern_recover':phase==='PRESENTING'?'present_result':working?(this.phaseTime<1.7?'laptop_reach_and_open':this.phaseTime>10?'work_reading':'work_typing_A'):phase==='SPEAKING'?'speak_neutral':'idle_breathe_A';
@@ -65,7 +70,11 @@ export class AvatarDirector {
         this.play(gestures[Math.floor(this.random()*gestures.length)],false);this.lastGesture=this.time;
       }
     }
-    if(settings.reducedMotion) { if(this.active)this.active.time=Math.min(.35,this.active.getClip().duration/2);this.mixer.update(0); }
+    if(settings.reducedMotion) {
+      for(const action of this.actions.values()) if(action!==this.active)action.stop();
+      if(this.active){this.active.stopFading().setEffectiveWeight(1);this.active.time=Math.min(.35,this.active.getClip().duration/2);}
+      this.mixer.update(0);
+    }
     else this.mixer.update(dt*settings.intensity);
     // Prop never reparents: safe placement survives interruption/fast completion.
     const retain=['running','approval','waiting'].includes(state.task);
@@ -81,11 +90,11 @@ export class AvatarDirector {
     // Browser TTS has no PCM/phoneme stream. This bounded approximation only runs
     // between genuine onstart/end/cancel callbacks, never from runtime SPEAKING.
     const mouth=state.utteranceId ? Math.max(0,Math.sin(this.time*18))*.48 : 0;
-    const smile=!settings.neutral && ['GREETING','PRESENTING','SPEAKING'].includes(phase)?.18:0;
+    const smile=!settings.neutral && ['GREETING','PRESENTING','SPEAKING'].includes(phase) ? .18 : 0;
     for(const mesh of this.face) {
       const dict=mesh.morphTargetDictionary!,weights=mesh.morphTargetInfluences!;
       for(const [name,index] of Object.entries(dict)) {
-        const target=name.includes('EyeBlink')?isBlink:name==='AA_VI_10_aa'?mouth:name==='AA_VI_13_O'?mouth*.22:name.includes('MouthSmile')?smile:name.includes('BrowInnerUp') && phase==='CLARIFYING'?.15:0;
+        const target=name.includes('EyeBlink')?isBlink:name==='AA_VI_10_aa'?mouth:name==='AA_VI_13_O'?mouth*.22:name.includes('MouthSmile')?smile:name.includes('BrowInnerUp') && phase==='CLARIFYING' ? .15 : 0;
         weights[index]=state.utteranceId || !name.startsWith('AA_')?T.MathUtils.damp(weights[index],target,22,dt):0;
       }
     }

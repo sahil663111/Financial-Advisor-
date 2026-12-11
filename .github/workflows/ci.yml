@@ -65,13 +65,16 @@ jobs:
         run: npm ci
 
       - name: Run unit tests (financial utils + JARVIS clap DSP + action dispatcher)
-        run: node --test tests/utils.test.mjs tests/jarvis.test.mjs
+        run: node --test tests/utils.test.mjs tests/jarvis.test.mjs tests/jarvis-avatar.test.mjs
 
       - name: Run ESLint on core lab, security, simulations & JARVIS files
         run: npx eslint src/app/layout.tsx src/contexts/JarvisContext.tsx src/components/jarvis/JarvisOrb.tsx src/components/jarvis/ClapCalibration.tsx src/components/jarvis/JarvisOverlay.tsx src/lib/jarvis/actions.ts src/lib/jarvis/api.ts src/lib/jarvis/audio/clapDetector.ts src/lib/jarvis/audio/providers.ts src/app/individual/ai-lab/page.tsx src/app/individual/expenses/page.tsx src/app/individual/security/page.tsx src/app/individual/twin/page.tsx src/app/individual/simulations/page.tsx
 
       - name: TypeScript typecheck
         run: npx tsc --noEmit
+
+      - name: Avatar lint
+        run: npx eslint src/lib/jarvis/avatar src/components/jarvis/avatar
 
       - name: Next.js production build
         run: npm run build
@@ -87,6 +90,7 @@ jobs:
       LLM_API_KEY: ""
       OPENROUTER_API_KEY: ""
       ALLOWED_ORIGINS: http://localhost:3000,http://127.0.0.1:3011,http://localhost:3011
+      NEXT_PUBLIC_API_URL: http://127.0.0.1:8000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -106,7 +110,7 @@ jobs:
           BE_PID=$!
           (cd Financial-Advisor-main/frontend && npx next start -p 3011 >/tmp/fe.log 2>&1) &
           FE_PID=$!
-          google-chrome --headless=new --no-sandbox --disable-gpu --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=/tmp/clap_ci.wav --remote-debugging-port=9233 about:blank >/tmp/chrome.log 2>&1 &
+          google-chrome --headless=new --no-sandbox --enable-unsafe-swiftshader --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=/tmp/clap_ci.wav --remote-debugging-port=9233 about:blank >/tmp/chrome.log 2>&1 &
           CH_PID=$!
           trap "kill $CH_PID $FE_PID $BE_PID || true" EXIT
           for i in $(seq 1 40); do
@@ -116,3 +120,10 @@ jobs:
             sleep 1
           done
           python Financial-Advisor-main/frontend/tests/e2e_jarvis_browser.py http://127.0.0.1:3011 9233
+          (cd Financial-Advisor-main/frontend && AVATAR_TEST_URL=http://127.0.0.1:3011 AVATAR_CDP_PORT=9233 node tests/e2e_jarvis_avatar.mjs)
+      - name: Save synthetic avatar browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-avatar-browser-evidence
+          path: Financial-Advisor-main/docs/jarvis/avatar/evidence/

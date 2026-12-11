@@ -1,0 +1,16 @@
+# Isolated verification dependencies, runtime profiles and downloaded asset sources.
+__pycache__/
+.avatar-verified-deps/
+.avatar-verified-next/
+.avatar-build-sandbox/
+.avatar-test-browser/
+.avatar-test-evidence/
+Financial-Advisor-main/backend/.avatar-test-deps/
+Financial-Advisor-main/frontend/scripts/rocketbox-source/
+Financial-Advisor-main/frontend/scripts/rocketbox-source.zip
+Financial-Advisor-main/frontend/scripts/rocketbox-business-*.zip
+Financial-Advisor-main/frontend/.avatar-clap.wav
+Financial-Advisor-main/frontend/.avatar-chrome/
+Financial-Advisor-main/frontend/.avatar-chrome-audio/
+Financial-Advisor-main/frontend/.avatar-chrome-final/
+Financial-Advisor-main/frontend/.avatar-browser-*.log

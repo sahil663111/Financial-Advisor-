@@ -1,0 +1,21 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.6, pytest-9.2.0, pluggy-1.7.0
+rootdir: D:\Financial Advisor\Financial-Advisor-main\backend
+configfile: pytest.ini
+plugins: anyio-4.16.0, langsmith-0.16.12, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collected 50 items
+
+tests\test_accounting.py .....                                           [ 10%]
+tests\test_age_planner.py ....                                           [ 18%]
+tests\test_ai_lab.py ......                                              [ 30%]
+tests\test_audit_fixes_v2.py ......                                      [ 42%]
+tests\test_avatar_conversation.py ..                                     [ 46%]
+tests\test_comprehensive.py ........                                     [ 62%]
+tests\test_individual_features.py ..                                     [ 66%]
+tests\test_isolation.py ..                                               [ 70%]
+tests\test_jarvis_controller.py ........                                 [ 86%]
+tests\test_payroll.py ....                                               [ 94%]
+tests\test_simulations.py ...                                            [100%]
+
+================ 50 passed, 1669 warnings in 70.33s (0:01:10) =================

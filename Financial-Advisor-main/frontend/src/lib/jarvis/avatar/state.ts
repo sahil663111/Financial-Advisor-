@@ -1,6 +1,6 @@
 import type { JarvisEventRecord, JarvisRunResponse } from '../types';
 
-export type Phase = 'STANDBY' | 'GREETING' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'WORKING' | 'WAITING_APPROVAL' | 'CLARIFYING' | 'PRESENTING' | 'RECOVERING' | 'DISABLED';
+export type Phase = 'STANDBY' | 'GREETING' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'WORKING' | 'WAITING_APPROVAL' | 'WAITING' | 'CLARIFYING' | 'PRESENTING' | 'RECOVERING' | 'DISABLED';
 export type Task = 'none' | 'running' | 'waiting' | 'approval' | 'succeeded' | 'failed' | 'cancelled';
 export interface AvatarState {
   conversation: 'idle' | 'greeting' | 'listening' | 'thinking';
@@ -11,12 +11,13 @@ export interface AvatarState {
   activationAt: number;
   clarification: boolean;
   disabled: boolean;
+  interrupted: boolean;
   cursors: Record<string, number>;
   terminal: string[];
   pendingUI: Record<string, string>;
   failedStep: boolean;
 }
-export const initialAvatarState: AvatarState = { conversation: 'idle', task: 'none', activationAt: 0, clarification: false, disabled: false, cursors: {}, terminal: [], pendingUI: {}, failedStep: false };
+export const initialAvatarState: AvatarState = { conversation: 'idle', task: 'none', activationAt: 0, clarification: false, disabled: false, interrupted: false, cursors: {}, terminal: [], pendingUI: {}, failedStep: false };
 export type AvatarInput =
   | { type: 'reset'; disabled?: boolean }
   | { type: 'wake'; id: string; at: number }
@@ -24,6 +25,7 @@ export type AvatarInput =
   | { type: 'speech.start'; id: string }
   | { type: 'speech.end'; id: string }
   | { type: 'speech.stop' }
+  | { type: 'interrupt' }
   | { type: 'select'; runId: string }
   | { type: 'outcome'; runId: string; status: string }
   | { type: 'event'; event: JarvisEventRecord }
@@ -37,13 +39,15 @@ function finish(s: AvatarState, status: string): AvatarState {
   if (status === 'CANCELLED') return { ...s, task: 'cancelled' };
   if (status !== 'COMPLETED') return s;
   const receipts = Object.values(s.pendingUI);
+  if (s.task === 'none' && receipts.length === 0) return s;
   return { ...s, task: s.failedStep || receipts.some(x => !['PENDING', 'SUCCEEDED'].includes(x)) ? 'failed' : receipts.includes('PENDING') ? 'waiting' : 'succeeded' };
 }
 
 /** Presentation only. No actions, financial values, generated metadata or permissions. */
 export function avatarReducer(s: AvatarState, input: AvatarInput): AvatarState {
   if (input.type === 'reset') return { ...initialAvatarState, disabled: Boolean(input.disabled) };
-  if (input.type === 'wake') return s.activationId === input.id ? s : { ...s, activationId: input.id, activationAt: input.at, conversation: 'greeting', utteranceId: undefined };
+  if (input.type === 'wake') return s.activationId === input.id ? s : { ...s, activationId: input.id, activationAt: input.at, conversation: 'greeting', utteranceId: undefined, interrupted: false };
+  if (input.type === 'interrupt') return { ...s, interrupted: true, utteranceId: undefined };
   if (input.type === 'conversation') return { ...s, conversation: input.value };
   if (input.type === 'speech.start') return { ...s, utteranceId: input.id };
   if (input.type === 'speech.end') return s.utteranceId === input.id ? { ...s, utteranceId: undefined, conversation: 'idle' } : s;
@@ -64,7 +68,8 @@ export function avatarReducer(s: AvatarState, input: AvatarInput): AvatarState {
     const failedStep = (r.step_results || []).some(x => !['SUCCEEDED', 'DEDUPLICATED', 'AWAITING_APPROVAL'].includes(x.status));
     const terminal = s.terminal.filter(x => x !== r.run_id);
     if (!['AWAITING_APPROVAL','CLARIFICATION_REQUIRED','RUNNING'].includes(r.status)) terminal.push(r.run_id);
-    return finish({ ...s, runId: r.run_id, pendingUI, failedStep, terminal: terminal.slice(-32) }, r.status);
+    const task = (r.step_results || []).length > 0 && s.task === 'none' ? 'running' : s.task;
+    return finish({ ...s, task, runId: r.run_id, pendingUI, failedStep, terminal: terminal.slice(-32) }, r.status);
   }
   const e = input.event;
   if (!e || typeof e.run_id !== 'string' || e.run_id.length > 100 || !Number.isSafeInteger(e.seq) || e.seq <= (s.cursors[e.run_id] || 0) || !e.payload || typeof e.payload !== 'object') return s;
@@ -78,7 +83,7 @@ export function avatarReducer(s: AvatarState, input: AvatarInput): AvatarState {
   if (e.type === 'approval.executing') n = { ...n, task: 'running' };
   if (e.type === 'approval.resolved' && p.decision === 'REJECT') n = { ...n, task: 'cancelled' };
   if (e.type === 'step.started') n = { ...n, task: 'running' };
-  if (e.type === 'step.failed' || (e.type === 'step.completed' && p.status && !['SUCCEEDED', 'DEDUPLICATED', 'AWAITING_APPROVAL'].includes(String(p.status)))) n = { ...n, failedStep: true, task: 'failed' };
+  if (['step.failed','tool.failed'].includes(e.type) || (['step.completed','tool.completed'].includes(e.type) && p.status && !['SUCCEEDED', 'DEDUPLICATED', 'AWAITING_APPROVAL'].includes(String(p.status)))) n = { ...n, failedStep: true, task: 'failed' };
   if (e.type === 'approval.required') n = { ...n, task: 'approval' };
   if (e.type === 'ui.action' && typeof p.action_id === 'string') n = { ...n, pendingUI: { ...n.pendingUI, [p.action_id]: 'PENDING' } };
   if (['run.completed', 'run.failed', 'run.cancelled'].includes(e.type)) {
@@ -96,6 +101,7 @@ export function avatarPhase(s: AvatarState): Phase {
   if (s.task === 'approval') return 'WAITING_APPROVAL';
   if (s.clarification) return 'CLARIFYING';
   if (s.utteranceId) return 'SPEAKING';
+  if (s.task === 'waiting') return 'WAITING';
   if (s.conversation === 'greeting') return 'GREETING';
   if (s.task === 'running') return 'WORKING';
   if (s.conversation === 'thinking') return 'THINKING';
@@ -103,4 +109,4 @@ export function avatarPhase(s: AvatarState): Phase {
   return 'STANDBY';
 }
 
-export const phaseLabels: Record<Phase, string> = { STANDBY: 'Ready', GREETING: 'Greeting', LISTENING: 'Listening', THINKING: 'Thinking', SPEAKING: 'Speaking', WORKING: 'Working — active tool', WAITING_APPROVAL: 'Waiting for your approval', CLARIFYING: 'More information needed', PRESENTING: 'Verified result available', RECOVERING: 'Work stopped — check the result', DISABLED: 'Assistant off' };
+export const phaseLabels: Record<Phase, string> = { STANDBY: 'Ready', GREETING: 'Greeting', LISTENING: 'Listening', THINKING: 'Thinking', SPEAKING: 'Speaking', WORKING: 'Working — active tool', WAITING: 'Waiting for a verified receipt', WAITING_APPROVAL: 'Waiting for your approval', CLARIFYING: 'More information needed', PRESENTING: 'Verified result available', RECOVERING: 'Work stopped — check the result', DISABLED: 'Assistant off' };
