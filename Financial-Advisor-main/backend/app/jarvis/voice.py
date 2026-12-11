@@ -1,8 +1,7 @@
 """
-Voice Provider Session Issuance Helper.
-Integrates cleanly with OpenAI Realtime ephemeral client-secret minting when
-OPENAI_REALTIME_API_KEY is configured, or degrades honestly to browser Speech/TTS/text.
-Never generates fake local realtime tokens or exposes long-lived backend API keys.
+Voice Provider Session Helper (Gemini-first + Browser STT/TTS, optional OpenAI Realtime).
+Never uses OpenAI unless explicitly requested AND configured with OPENAI_REALTIME_API_KEY.
+Never generates fake local realtime tokens or exposes long-lived backend API keys to clients.
 """
 import os
 import uuid
@@ -10,19 +9,38 @@ from typing import Any
 import httpx
 
 from app.config import settings
+from app.utils.llm import get_gemini_runtime_status
 
 
 async def issue_voice_session_info(provider: str = "browser") -> dict[str, Any]:
+    if provider == "gemini":
+        gem = get_gemini_runtime_status()
+        if gem["configured_keys_count"] == 0:
+            return {
+                "provider": "gemini",
+                "status": "UNCONFIGURED",
+                "fallback": "browser",
+                "message": "No Gemini API keys configured on backend; using browser STT/TTS + deterministic JARVIS mode.",
+            }
+        return {
+            "provider": "gemini",
+            "status": "AVAILABLE",
+            "session_id": f"gv_{uuid.uuid4().hex[:12]}",
+            "transport": "browser_stt_tts_with_gemini_backend",
+            "primary_model": gem["primary_model"],
+            "fallback_model": gem["fallback_model"],
+            "configured_keys_count": gem["configured_keys_count"],
+            "privacy_notice": "Browser microphone speech-to-text stays on client until transcript is sent to your authenticated JARVIS Gemini backend.",
+        }
+
     if provider == "openai_realtime":
-        rt_key = os.getenv("OPENAI_REALTIME_API_KEY") or (
-            settings.LLM_API_KEY if settings.LLM_PROVIDER == "openai" and settings.LLM_API_KEY else ""
-        )
+        rt_key = os.getenv("OPENAI_REALTIME_API_KEY", "").strip()
         if not rt_key:
             return {
                 "provider": "openai_realtime",
                 "status": "UNCONFIGURED",
-                "fallback": "browser",
-                "message": "OPENAI_REALTIME_API_KEY is not configured on backend; falling back cleanly to browser Web Speech / text mode.",
+                "fallback": "gemini" if settings.gemini_api_keys_list else "browser",
+                "message": "OpenAI Realtime is not configured (Gemini provider is active). Falling back to browser/Gemini voice mode.",
             }
 
         base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")

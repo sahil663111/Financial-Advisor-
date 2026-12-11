@@ -896,7 +896,7 @@ async def build_execution_plan(
         return det
 
     # Optional LLM structured conversational & planning router when API key configured
-    if settings.LLM_API_KEY or settings.OPENROUTER_API_KEY:
+    if settings.gemini_api_keys_list or settings.LLM_API_KEY or settings.OPENROUTER_API_KEY:
         prompt = (
             "You are JARVIS Dialogue & Tool Planner for Financial OS. Return STRICT JSON ONLY:\n"
             '{"intent":"string","dialogue_mode":"GREETING|SMALL_TALK|GENERAL_QUESTION|FINANCIAL_ADVICE|CLARIFICATION|TASK_REQUEST|UNSUPPORTED",'

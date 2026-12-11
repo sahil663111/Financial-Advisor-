@@ -260,6 +260,7 @@ export class WebSpeechWakeWordProvider {
 export class BrowserTTSProvider implements TextToSpeechProvider {
   public readonly id = 'browser_speech_synthesis';
   private generation = 0;
+  private guard: ReturnType<typeof setTimeout> | null = null;
 
   public isSupported(): boolean {
     return typeof window !== 'undefined' && 'speechSynthesis' in window;
@@ -275,6 +276,7 @@ export class BrowserTTSProvider implements TextToSpeechProvider {
     }
     try {
       this.generation += 1;
+      if (this.guard) clearTimeout(this.guard);
       const myGen = this.generation;
       window.speechSynthesis.cancel();
       const utt = new SpeechSynthesisUtterance(text);
@@ -284,6 +286,8 @@ export class BrowserTTSProvider implements TextToSpeechProvider {
       const finish = () => {
         if (ended || myGen !== this.generation) return;
         ended = true;
+        if (this.guard) clearTimeout(this.guard);
+        this.guard = null;
         opts.onEnd?.();
       };
       utt.onstart = () => {
@@ -293,7 +297,12 @@ export class BrowserTTSProvider implements TextToSpeechProvider {
       utt.onerror = finish;
       // Guard against Chrome speechSynthesis stalls
       const guardMs = Math.min(18000, Math.max(3000, text.length * 95));
-      setTimeout(finish, guardMs);
+      this.guard = setTimeout(() => {
+        if (myGen !== this.generation) return;
+        // A timeout is cancellation, never an invented successful audio end.
+        window.speechSynthesis.cancel();
+        finish();
+      }, guardMs);
       window.speechSynthesis.speak(utt);
     } catch {
       opts.onEnd?.();
@@ -302,6 +311,8 @@ export class BrowserTTSProvider implements TextToSpeechProvider {
 
   public stop(): void {
     this.generation += 1;
+    if (this.guard) clearTimeout(this.guard);
+    this.guard = null;
     if (this.isSupported()) {
       try {
         window.speechSynthesis.cancel();

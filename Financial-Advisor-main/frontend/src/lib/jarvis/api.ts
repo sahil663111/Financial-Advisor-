@@ -35,6 +35,32 @@ async function jarvisFetch<T>(path: string, init: RequestInit = {}): Promise<T> 
 }
 
 export const jarvisApi = {
+  /** Live user feed is established before commands; run SSE remains the replay path. */
+  observeEvents: async (onEvent: (event: JarvisEventRecord) => void, signal: AbortSignal, onConnected: () => void): Promise<void> => {
+    const token = tokenStore.get();
+    const response = await fetch(`${API_BASE}/events`, { headers: token ? { 'X-Access-Token': token } : {}, credentials: 'include', signal });
+    if (!response.ok || !response.body) throw new Error('Live presentation feed unavailable');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > 1_000_000) throw new Error('Event frame too large');
+        const frames = buffer.split('\n\n'); buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const line = frame.split('\n').find(x => x.startsWith('data: '));
+          if (!line) continue;
+          let event;
+          try { event = JSON.parse(line.slice(6)); } catch { continue; }
+          if (event.type === 'stream.connected') onConnected();
+          else if (event.run_id && event.seq) onEvent(event);
+        }
+      }
+    } finally { reader.releaseLock(); }
+  },
   sendCommand: (payload: {
     text: string;
     thread_id?: string | null;

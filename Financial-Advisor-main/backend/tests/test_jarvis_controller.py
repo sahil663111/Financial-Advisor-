@@ -599,6 +599,35 @@ class TestJarvisController(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rt.json()["status"], "UNCONFIGURED")
         self.assertIsNone(rt.json().get("ephemeral_session_id"))
 
+        # Gemini multi-key failover test (mocks 4 failures then succeeds cleanly on 5th key without calling OpenAI)
+        from app.config import settings as app_settings
+        from app.utils.llm import generate_text, get_gemini_runtime_status
+        seen_attempts: list[tuple[str, str]] = []
+
+        async def _fake_gemini_call(*, api_key: str, model_name: str, contents, system_prompt=None):
+            seen_attempts.append((api_key, model_name))
+            if len(seen_attempts) < 5:
+                raise RuntimeError("Simulated 429 quota exhausted")
+            return "Gemini fallback key 5 succeeded"
+
+        with patch.object(app_settings, "LLM_PROVIDER", "gemini"), \
+             patch.object(app_settings, "LLM_API_KEY", "test_key_1"), \
+             patch.object(app_settings, "LLM_FALLBACK_API_KEYS", "test_key_2,test_key_3,test_key_4,test_key_5"), \
+             patch.object(app_settings, "LLM_MODEL", "gemini-3.6-flash"), \
+             patch.object(app_settings, "LLM_FALLBACK_MODEL", "gemini-3.5-flash-lite"), \
+             patch("app.utils.llm._httpx_gemini_generate_content", side_effect=_fake_gemini_call):
+            out_txt = await generate_text("Say hello")
+            self.assertEqual(out_txt, "Gemini fallback key 5 succeeded")
+            self.assertEqual([k for k, _ in seen_attempts], ["test_key_1", "test_key_2", "test_key_3", "test_key_4", "test_key_5"])
+            st_gem = get_gemini_runtime_status()
+            self.assertEqual(st_gem["configured_keys_count"], 5)
+            self.assertEqual(st_gem["last_active_slot"], 5)
+
+            vs_gem = self.client.post("/api/v1/jarvis/voice/session?provider=gemini", headers=headers)
+            self.assertEqual(vs_gem.status_code, 200)
+            self.assertEqual(vs_gem.json()["status"], "AVAILABLE")
+            self.assertEqual(vs_gem.json()["configured_keys_count"], 5)
+
         # Seed over-limit budget + create alert rule with quiet hours 22..7 IST
         await self.db.ind_budgets.insert_one({
             "user_id": u["user"]["id"],

@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "model": "/assets/jarvis/executive-assistant.glb",
+  "license": "/assets/jarvis/LICENSE-Rocketbox.md",
+  "sourceSHA256": "2d679e477dc8dae30cffc653b51fcf98c8cda3323f4b784c8ba82dee94a78765",
+  "sha256": "2cc90b97e6832ea3e9c85a11bed0b78909cb1e23ddf4d782d7fe14bd032a93ad",
+  "bytes": 7779420,
+  "quality": "licensed human base; locally authored motion, visual review required",
+  "axes": "meters, Y up, -Z forward; scene rotated PI at runtime",
+  "rig": {
+    "head": "Bip01 Head",
+    "leftThumbDistal": "Bip01 L Finger02",
+    "leftThumbIntermediate": "Bip01 L Finger01",
+    "leftThumbProximal": "Bip01 L Finger0",
+    "leftIndexDistal": "Bip01 L Finger12",
+    "leftIndexIntermediate": "Bip01 L Finger11",
+    "leftIndexProximal": "Bip01 L Finger1",
+    "leftMiddleDistal": "Bip01 L Finger22",
+    "leftMiddleIntermediate": "Bip01 L Finger21",
+    "leftMiddleProximal": "Bip01 L Finger2",
+    "leftRingDistal": "Bip01 L Finger32",
+    "leftRingIntermediate": "Bip01 L Finger31",
+    "leftRingProximal": "Bip01 L Finger3",
+    "leftLittleDistal": "Bip01 L Finger42",
+    "leftLittleIntermediate": "Bip01 L Finger41",
+    "leftLittleProximal": "Bip01 L Finger4",
+    "leftHand": "Bip01 L Hand",
+    "leftLowerArm": "Bip01 L Forearm",
+    "leftUpperArm": "Bip01 L UpperArm",
+    "leftShoulder": "Bip01 L Clavicle",
+    "rightThumbDistal": "Bip01 R Finger02",
+    "rightThumbIntermediate": "Bip01 R Finger01",
+    "rightThumbProximal": "Bip01 R Finger0",
+    "rightIndexDistal": "Bip01 R Finger12",
+    "rightIndexIntermediate": "Bip01 R Finger11",
+    "rightIndexProximal": "Bip01 R Finger1",
+    "rightMiddleDistal": "Bip01 R Finger22",
+    "rightMiddleIntermediate": "Bip01 R Finger21",
+    "rightMiddleProximal": "Bip01 R Finger2",
+    "rightRingDistal": "Bip01 R Finger32",
+    "rightRingIntermediate": "Bip01 R Finger31",
+    "rightRingProximal": "Bip01 R Finger3",
+    "rightLittleDistal": "Bip01 R Finger42",
+    "rightLittleIntermediate": "Bip01 R Finger41",
+    "rightLittleProximal": "Bip01 R Finger4",
+    "rightHand": "Bip01 R Hand",
+    "rightLowerArm": "Bip01 R Forearm",
+    "rightUpperArm": "Bip01 R UpperArm",
+    "rightShoulder": "Bip01 R Clavicle",
+    "neck": "Bip01 Neck",
+    "upperChest": "Bip01 Spine2",
+    "chest": "Bip01 Spine1",
+    "leftToes": "Bip01 L Toe0",
+    "leftFoot": "Bip01 L Foot",
+    "leftLowerLeg": "Bip01 L Calf",
+    "leftUpperLeg": "Bip01 L Thigh",
+    "rightToes": "Bip01 R Toe0",
+    "rightFoot": "Bip01 R Foot",
+    "rightLowerLeg": "Bip01 R Calf",
+    "rightUpperLeg": "Bip01 R Thigh",
+    "spine": "Bip01 Spine",
+    "hips": "Bip01 Pelvis"
+  },
+  "clips": {
+    "idle_breathe_A": {
+      "duration": 6,
+      "loop": true
+    },
+    "idle_breathe_B": {
+      "duration": 7,
+      "loop": true
+    },
+    "wake_attention": {
+      "duration": 0.6,
+      "loop": false
+    },
+    "greet_wave": {
+      "duration": 1.8,
+      "loop": false
+    },
+    "greet_nod": {
+      "duration": 0.8,
+      "loop": false
+    },
+    "listen_idle": {
+      "duration": 6,
+      "loop": true
+    },
+    "listen_nod": {
+      "duration": 0.7,
+      "loop": false
+    },
+    "listen_tilt": {
+      "duration": 0.9,
+      "loop": false
+    },
+    "think_enter": {
+      "duration": 0.6,
+      "loop": false
+    },
+    "think_idle": {
+      "duration": 4,
+      "loop": true
+    },
+    "speak_neutral": {
+      "duration": 5,
+      "loop": true
+    },
+    "gesture_open_palm": {
+      "duration": 1.4,
+      "loop": false
+    },
+    "gesture_two_hand": {
+      "duration": 1.7,
+      "loop": false
+    },
+    "gesture_precision": {
+      "duration": 1,
+      "loop": false
+    },
+    "gesture_reassure": {
+      "duration": 1.3,
+      "loop": false
+    },
+    "gesture_question": {
+      "duration": 1.2,
+      "loop": false
+    },
+    "acknowledge_task": {
+      "duration": 0.7,
+      "loop": false
+    },
+    "laptop_reach_and_open": {
+      "duration": 1.7,
+      "loop": false
+    },
+    "work_typing_A": {
+      "duration": 4,
+      "loop": true
+    },
+    "work_typing_B": {
+      "duration": 4.5,
+      "loop": true
+    },
+    "work_touchpad": {
+      "duration": 1.2,
+      "loop": false
+    },
+    "work_reading": {
+      "duration": 4,
+      "loop": true
+    },
+    "work_glance_user": {
+      "duration": 0.9,
+      "loop": false
+    },
+    "work_pause": {
+      "duration": 0.5,
+      "loop": false
+    },
+    "approval_wait": {
+      "duration": 5,
+      "loop": true
+    },
+    "laptop_close_and_stow": {
+      "duration": 1.5,
+      "loop": false
+    },
+    "present_result": {
+      "duration": 1.3,
+      "loop": false
+    },
+    "concern_recover": {
+      "duration": 1.1,
+      "loop": false
+    },
+    "cancel_ack": {
+      "duration": 0.7,
+      "loop": false
+    },
+    "sleep_goodbye": {
+      "duration": 1.2,
+      "loop": false
+    }
+  },
+  "morphs": [
+    "AA_VI_10_aa",
+    "AA_VI_11_E",
+    "AA_VI_12_I",
+    "AA_VI_13_O",
+    "AA_VI_14_U",
+    "AK_01_BrowDownLeft",
+    "AK_02_BrowDownRight",
+    "AK_03_BrowInnerUp",
+    "AK_09_EyeBlinkLeft",
+    "AK_10_EyeBlinkRight",
+    "AK_25_JawOpen",
+    "AK_44_MouthSmileLeft",
+    "AK_45_MouthSmileRight"
+  ],
+  "anchors": [
+    "leftGrip",
+    "rightGrip",
+    "leftKeyboard",
+    "rightKeyboard",
+    "touchpad",
+    "deskRest",
+    "laptopLidPivot"
+  ],
+  "capabilities": {
+    "skinnedHuman": true,
+    "facialMorphs": true,
+    "approximateLipSync": true,
+    "phonemeTiming": false,
+    "laptop": true,
+    "pointAtChart": false
+  },
+  "triangles": 7586,
+  "textures": 4
+}

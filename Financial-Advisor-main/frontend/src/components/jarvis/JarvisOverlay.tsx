@@ -6,6 +6,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useJarvis } from '@/contexts/JarvisContext';
 import JarvisOrb from './JarvisOrb';
 import ClapCalibration from './ClapCalibration';
+import JarvisAvatarPanel from './avatar/JarvisAvatarPanel';
 import { formatINR } from '@/lib/utils';
 import {
   BarChart,
@@ -178,6 +179,7 @@ export default function JarvisOverlay() {
             </div>
           )}
 
+          {tab === 'console' && <JarvisAvatarPanel key={user.id} />}
           {/* Body Content */}
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
             {tab === 'console' && (

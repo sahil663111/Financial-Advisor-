@@ -147,7 +147,7 @@ export interface JarvisPreferences {
   speaking_rate: number;
   verbosity: 'CONCISE' | 'BALANCED' | 'DETAILED';
   language: string;
-  realtime_voice_provider: 'browser' | 'openai_realtime' | 'disabled';
+  realtime_voice_provider: 'browser' | 'gemini' | 'openai_realtime' | 'disabled';
   consent_mic_background: boolean;
   preferred_date_range: string;
   preferred_report_format: 'csv' | 'pdf' | 'excel';

@@ -2,8 +2,8 @@
 
 ## 1. Environment Configuration
 Add optional environment variables in `Financial-Advisor-main/backend/.env` (see `.env.example`):
-- `LLM_PROVIDER` (`gemini` or `openai` / local LM Studio), `LLM_API_KEY`, `LLM_MODEL`, `OPENROUTER_API_KEY`
-- `OPENAI_REALTIME_API_KEY` (optional; enables `POST /api/v1/jarvis/voice/session?provider=openai_realtime`, otherwise reports `UNCONFIGURED` and falls back to browser Web Speech / text)
+- `LLM_PROVIDER` (`gemini` or `openai` / local LM Studio), `LLM_API_KEY` (primary Gemini key), `LLM_FALLBACK_API_KEYS` (optional comma-separated fallback Gemini keys), `LLM_MODEL` (e.g. `gemini-3.6-flash`), `LLM_FALLBACK_MODEL` (e.g. `gemini-3.5-flash-lite`), `OPENROUTER_API_KEY` (optional)
+- Gemini-first voice session: `POST /api/v1/jarvis/voice/session?provider=gemini` checks `LLM_API_KEY` / `LLM_FALLBACK_API_KEYS` and reports `READY` when configured (no OpenAI key required); `provider=openai_realtime` remains optional via `OPENAI_REALTIME_API_KEY` and otherwise reports `UNCONFIGURED`, falling back to browser Web Speech / text.
 - `MCP_AUTHORIZED_USER_EMAIL` (required when running standalone `python -m app.mcp_server` over stdio; fails closed if unset)
 
 ## 2. Clean Dependency Installation (Backend)

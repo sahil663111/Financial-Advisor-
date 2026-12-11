@@ -115,7 +115,7 @@ class PreferencesRequest(BaseModel):
     speaking_rate: float = Field(default=1.05, ge=0.5, le=2.0)
     verbosity: Literal["CONCISE", "BALANCED", "DETAILED"] = "BALANCED"
     language: str = Field(default="en-IN", max_length=20)
-    realtime_voice_provider: Literal["browser", "openai_realtime", "disabled"] = "browser"
+    realtime_voice_provider: Literal["browser", "gemini", "openai_realtime", "disabled"] = "browser"
     consent_mic_background: bool = False
     preferred_date_range: str = Field(default="this_month", max_length=40)
     preferred_report_format: Literal["csv", "pdf", "excel"] = "pdf"

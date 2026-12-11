@@ -7,6 +7,7 @@ import React, {
   useEffect,
   useMemo,
   useRef,
+  useReducer,
   useState,
 } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
@@ -29,6 +30,7 @@ import {
   WebSpeechWakeWordProvider,
 } from '@/lib/jarvis/audio/providers';
 import { ROUTE_PATHS } from '@/lib/jarvis/routes';
+import { avatarReducer, initialAvatarState, type AvatarState } from '@/lib/jarvis/avatar/state';
 import type {
   ApprovalProposal,
   AudioDiagnosticsSnapshot,
@@ -140,6 +142,7 @@ function buildGreetingText(fullName?: string | null, preferredName?: string | nu
 }
 
 interface JarvisContextValue {
+  avatar: AvatarState;
   open: boolean;
   setOpen: (v: boolean) => void;
   runtimeState: JarvisRuntimeState;
@@ -224,6 +227,41 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [messages, setMessages] = useState<JarvisMessage[]>([]);
   const [events, setEvents] = useState<JarvisEventRecord[]>([]);
+  const [avatar, present] = useReducer(avatarReducer, initialAvatarState);
+  const speechGeneration = useRef(0);
+  const commandGeneration = useRef(0);
+  const sessionGeneration = useRef(0);
+  const feedReady = useRef<Promise<void>>(Promise.resolve());
+  const invalidatePresentation = useCallback(() => { speechGeneration.current++; sessionGeneration.current++; }, []);
+  const acceptEvent = useCallback((event: JarvisEventRecord) => {
+    present({ type: 'event', event });
+    if (event.type === 'run.started') setActiveRunId(event.run_id);
+    setEvents(prev => prev.some(e => e.run_id === event.run_id && e.seq === event.seq) ? prev : [...prev.slice(-80), event]);
+  }, []);
+
+  useEffect(() => {
+    const generation = ++sessionGeneration.current;
+    const controller = new AbortController();
+    present({ type: 'reset', disabled: !user });
+    if (!user) return;
+    let ready: () => void = () => {};
+    feedReady.current = new Promise<void>(resolve => { ready = resolve; });
+    const reconnect = async () => {
+      while (!controller.signal.aborted) {
+        try {
+          await jarvisApi.observeEvents(event => {
+            if (generation === sessionGeneration.current) acceptEvent(event);
+          }, controller.signal, ready);
+        } catch { /* Existing command response/replay remains available offline. */ }
+        if (!controller.signal.aborted) await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 1500);
+          controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    };
+    void reconnect();
+    return () => { controller.abort(); invalidatePresentation(); };
+  }, [user, acceptEvent, invalidatePresentation]);
   const [approvals, setApprovals] = useState<ApprovalProposal[]>([]);
   const [proactiveAlerts, setProactiveAlerts] = useState<ProactiveAlert[]>([]);
   const [prefs, setPrefs] = useState<JarvisPreferences>(DEFAULT_PREFS);
@@ -369,6 +407,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     wakeWordRef.current?.stopMonitoring();
     sttRef.current?.stopListening();
     ttsRef.current?.stop();
+    speechGeneration.current++;
+    present({ type: 'speech.stop' });
 
     try { sourceNodeRef.current?.disconnect(); } catch {}
     try { workletNodeRef.current?.disconnect(); } catch {}
@@ -427,7 +467,15 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (authLoading || !user) {
       stopAudioTracks();
+      ttsRef.current?.stop();
+      sttRef.current?.stopListening();
+      sseAbortRef.current?.abort();
       Promise.resolve().then(() => {
+        setMessages([]);
+        setEvents([]);
+        setThreadId(null);
+        setActiveRunId(null);
+        setApprovals([]);
         setMicLevel(0);
         setRuntimeState('DISABLED');
       });
@@ -535,6 +583,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, [clearInactivityTimer, returnToStandbyState]);
 
   const speakAndThen = useCallback((summary: string, onDone?: () => void) => {
+    const generation = ++speechGeneration.current;
+    const session = sessionGeneration.current;
+    const id = `speech_${generation}`;
+    present({ type: 'speech.stop' });
     const p = prefsRef.current;
     if (!p.tts_enabled || p.quiet_mode || privacyRef.current || !summary.trim()) {
       onDone?.();
@@ -546,9 +598,16 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     ttsRef.current?.speak(summary, {
       rate: p.speaking_rate,
       language: p.language || 'en-IN',
-      onStart: () => setRuntimeState('SPEAKING'),
+      onStart: () => {
+        if (generation !== speechGeneration.current || session !== sessionGeneration.current) return;
+        present({ type: 'speech.start', id });
+        setRuntimeState('SPEAKING');
+      },
       onEnd: () => {
+        if (generation !== speechGeneration.current || session !== sessionGeneration.current) return;
+        present({ type: 'speech.end', id });
         setTimeout(() => {
+          if (generation !== speechGeneration.current || session !== sessionGeneration.current) return;
           clapDetectorRef.current.setGated(false);
           onDone?.();
         }, 220);
@@ -570,6 +629,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
   const executeUIActions = useCallback(async (runId: string, actions: UIActionDirective[]) => {
     let activeKey = inferPageKey(pathnameRef.current);
+    let verified = true;
     for (const act of actions) {
       const explicitKey = typeof act.params?.page_key === 'string' && act.params.page_key ? act.params.page_key : '';
       const targetKey = explicitKey || activeKey;
@@ -604,6 +664,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       if (act.tool === 'ui.navigate' && res.status === 'SUCCEEDED' && explicitKey) {
         activeKey = explicitKey;
       }
+      present({ type: 'receipt', runId, actionId: act.action_id, status: res.status });
+      if (res.status !== 'SUCCEEDED') verified = false;
       if (act.requires_ack) {
         jarvisApi.sendUIReceipt(runId, {
           action_id: act.action_id,
@@ -614,6 +676,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         }).catch(() => {});
       }
     }
+    return verified;
   }, [disarmAudioStandby, setAccent, setColorMode, togglePrivacyMode, waitForAdapter, waitForRoute]);
 
   const submitCommand = useCallback(async (
@@ -623,6 +686,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   ) => {
     const cleaned = text.trim();
     if (!cleaned || !userRef.current) return;
+    const session = sessionGeneration.current;
+    present({ type: 'conversation', value: 'thinking' });
+    const command = ++commandGeneration.current;
 
     clearInactivityTimer();
     setOpen(true);
@@ -651,6 +717,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setMessages((prev) => [...prev, userMsg]);
 
     try {
+      // Bound the wait: text control remains usable if the live feed is unavailable.
+      await Promise.race([feedReady.current, new Promise(resolve => setTimeout(resolve, 500))]);
+      if (session !== sessionGeneration.current) return;
       const run = await jarvisApi.sendCommand({
         text: cleaned,
         thread_id: threadId,
@@ -660,6 +729,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         voice_confidence: voiceConf,
       });
 
+      if (session !== sessionGeneration.current || command !== commandGeneration.current) return;
+      present({ type: 'select', runId: run.run_id });
+      present({ type: 'snapshot', run });
       setThreadId(run.thread_id);
       setActiveRunId(run.run_id);
 
@@ -670,17 +742,15 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         run.run_id,
         0,
         (evt) => {
-          setEvents((prev) => {
-            if (prev.some((e) => e.run_id === evt.run_id && e.seq === evt.seq)) return prev;
-            return [...prev.slice(-80), evt];
-          });
+          if (session === sessionGeneration.current) acceptEvent(evt);
         },
         ac.signal,
       );
 
+      let uiVerified = true;
       if (run.ui_actions?.length) {
         setRuntimeState('EXECUTING');
-        await executeUIActions(run.run_id, run.ui_actions);
+        uiVerified = await executeUIActions(run.run_id, run.ui_actions);
       }
 
       if (run.pending_approvals?.length) {
@@ -695,7 +765,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         disarmAudioStandby();
       }
 
-      const displayText = privacyRef.current && run.spoken_summary
+      const displayText = !uiVerified ? 'The requested interface change could not be verified. Check the timeline before retrying.' : privacyRef.current && run.spoken_summary
         ? `${run.final_response} (Privacy masking active for voice output)`
         : run.final_response;
 
@@ -707,7 +777,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         timestamp: new Date().toISOString(),
         charts: run.charts as JarvisChartSpec[],
         step_results: run.step_results as JarvisStepResult[],
-        status: run.status,
+        status: uiVerified ? run.status : 'FAILED',
       };
       setMessages((prev) => [...prev, assistantMsg]);
 
@@ -718,7 +788,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         run.next_turn?.listen_after_speech !== false &&
         Boolean(sttRef.current?.isSupported());
 
-      speakAndThen(run.spoken_summary, () => {
+      speakAndThen(uiVerified ? run.spoken_summary : displayText, () => {
         if (run.pending_approvals?.length) {
           setRuntimeState('AWAITING_APPROVAL');
           if (shouldContinueListening) startPushToTalkRef.current(true);
@@ -729,6 +799,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         }
       });
     } catch (err) {
+      if (session !== sessionGeneration.current) return;
       const msg = err instanceof Error ? err.message : 'Command execution failed';
       setRuntimeState('ERROR');
       setMessages((prev) => [
@@ -744,6 +815,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     }
   }, [
     buildContextEnvelope,
+    acceptEvent,
     clearInactivityTimer,
     disarmAudioStandby,
     executeUIActions,
@@ -756,6 +828,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     clearInactivityTimer();
     activeConversationRef.current = false;
     ttsRef.current?.stop();
+    speechGeneration.current++;
+    present({ type: 'speech.stop' });
     sttRef.current?.stopListening();
     clapDetectorRef.current.setGated(false);
     setInterimTranscript('');
@@ -766,6 +840,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     if (!userRef.current) return;
     // Barge-in: stop active TTS & wake-word before opening single STT instance
     ttsRef.current?.stop();
+    speechGeneration.current++;
+    present({ type: 'speech.stop' });
     wakeWordRef.current?.stopMonitoring();
     clapDetectorRef.current.setGated(true);
     setOpen(true);
@@ -791,6 +867,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     activeConversationRef.current = true;
     scheduleInactivityTimeout();
     setRuntimeState('LISTENING');
+    present({ type: 'conversation', value: 'listening' });
     sttRef.current.startListening({
       language: prefsRef.current.language || 'en-IN',
       onInterim: (t) => setInterimTranscript(t),
@@ -847,8 +924,11 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
     wakeWordRef.current?.stopMonitoring();
     ttsRef.current?.stop();
+    speechGeneration.current++;
+    present({ type: 'speech.stop' });
     setOpen(true);
     setRuntimeState('ACTIVATING');
+    present({ type: 'wake', id: crypto.randomUUID(), at: Date.now() });
     activeConversationRef.current = true;
     diagMutableRef.current.lastWakeTimestamp = new Date().toISOString();
     diagMutableRef.current.lastWakeSource = source;
@@ -1326,9 +1406,19 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     decision: 'APPROVE' | 'REJECT',
     editedArgs?: Record<string, unknown>,
   ) => {
-    const res = await jarvisApi.decideApproval(approvalId, decision, undefined, editedArgs);
+    const session = sessionGeneration.current;
+    const runId = approvals.find(a => a.id === approvalId)?.run_id;
+    const res = await jarvisApi.decideApproval(approvalId, decision, undefined, editedArgs).catch(error => {
+      if (session === sessionGeneration.current && runId) {
+        present({ type: 'outcome', runId, status: 'FAILED' });
+        setMessages(prev => [...prev, { id: crypto.randomUUID(), role: 'assistant', content: 'The approval could not be committed. Review the proposal and timeline before retrying.', timestamp: new Date().toISOString(), status: 'FAILED' }]);
+      }
+      throw error;
+    });
+    if (session !== sessionGeneration.current) return;
     setApprovals((prev) => prev.filter((a) => a.id !== approvalId));
     if (decision === 'REJECT') {
+      if (runId) present({ type: 'outcome', runId, status: 'CANCELLED' });
       setMessages((prev) => [
         ...prev,
         { id: `m_${Date.now()}_rej`, role: 'assistant', content: 'Proposal cancelled. No financial records were changed.', timestamp: new Date().toISOString() },
@@ -1336,11 +1426,16 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       returnToStandbyState();
       return;
     }
+    if (!res.executed || !res.result) {
+      if (runId) present({ type: 'outcome', runId, status: 'FAILED' });
+      return;
+    }
     const summary = String((res.result || {}).summary || 'Approved action has been saved.');
     const actions = ((res.result || {}).ui_actions || []) as UIActionDirective[];
     if (actions.length && res.approval?.run_id) {
       await executeUIActions(res.approval.run_id, actions);
     }
+    if (runId) present({ type: 'outcome', runId, status: 'COMPLETED' });
     setMessages((prev) => [
       ...prev,
       { id: `m_${Date.now()}_ok`, role: 'assistant', content: summary, run_id: res.approval?.run_id, timestamp: new Date().toISOString(), status: 'COMPLETED' },
@@ -1352,13 +1447,14 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         returnToStandbyState();
       }
     });
-  }, [executeUIActions, returnToStandbyState, speakAndThen, startPushToTalk]);
+  }, [approvals, executeUIActions, returnToStandbyState, speakAndThen, startPushToTalk]);
 
   const cancelActiveRun = useCallback(async () => {
     stopSpeechAndMic();
     if (!activeRunId) return;
     try {
       const res = await jarvisApi.cancelRun(activeRunId);
+      present({ type: 'outcome', runId: activeRunId, status: res.status });
       setApprovals((prev) => prev.filter((a) => a.run_id !== activeRunId));
       setMessages((prev) => [
         ...prev,
@@ -1409,6 +1505,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, [lastTransients, runtimeState]);
 
   const value = useMemo<JarvisContextValue>(() => ({
+    avatar,
     open,
     setOpen,
     runtimeState,
@@ -1456,7 +1553,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     refreshProactive,
     clearConversation,
   }), [
-    open, runtimeState, micPermission, micLevel, noiseFloor, lastTransients,
+    avatar, open, runtimeState, micPermission, micLevel, noiseFloor, lastTransients,
     lastPairGapMs, testWakeCount, calibrationTestOnly, interimTranscript, messages, events,
     activeRunId, approvals, proactiveAlerts, prefs, capabilities, activeOrgId,
     frontendFilters, selectedRecord, audioDiagnostics, audioInputDevices, calibrationWizard,

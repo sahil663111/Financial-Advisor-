@@ -17,7 +17,9 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "gemini"
     LLM_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     LLM_API_KEY: str = ""
+    LLM_FALLBACK_API_KEYS: str = ""
     LLM_MODEL: str = "gemini-3.6-flash"
+    LLM_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     LLM_REASONING_EFFORT: Optional[str] = None
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_MODEL: str = "qwen/qwen3.8-27b:free"
@@ -34,7 +36,20 @@ class Settings(BaseSettings):
 
     @property
     def allowed_origins_list(self) -> list[str]:
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
+        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def gemini_api_keys_list(self) -> list[str]:
+        """Ordered deduplicated list of primary + comma-separated fallback Gemini keys."""
+        raw = [self.LLM_API_KEY, *self.LLM_FALLBACK_API_KEYS.split(",")]
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in raw:
+            k = (item or "").strip()
+            if k and k not in seen:
+                seen.add(k)
+                ordered.append(k)
+        return ordered
 
     class Config:
         env_file = ".env"

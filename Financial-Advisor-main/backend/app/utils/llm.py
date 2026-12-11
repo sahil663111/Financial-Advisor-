@@ -1,11 +1,15 @@
 """
 Shared LLM provider abstraction.
-Supports LM Studio / any OpenAI-compatible endpoint (default) as well as Google Gemini.
+Supports Google Gemini with automatic multi-key + fallback-model failover
+(`LLM_API_KEY` -> `LLM_FALLBACK_API_KEYS` across `LLM_MODEL` -> `LLM_FALLBACK_MODEL`),
+as well as OpenAI-compatible local/cloud endpoints.
 """
+import asyncio
 import base64
 import json
 import re
 from typing import Any, AsyncGenerator, Awaitable, Callable, Optional
+import httpx
 
 try:
     from openai import AsyncOpenAI
@@ -18,6 +22,43 @@ from app.config import settings
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_GEMINI_LOCK = asyncio.Lock()
+_GEMINI_METRICS: dict[str, Any] = {
+    "last_active_slot": None,
+    "last_active_model": None,
+    "fallback_activations": 0,
+    "last_error": None,
+}
+
+
+def get_gemini_runtime_status() -> dict[str, Any]:
+    keys = settings.gemini_api_keys_list
+    return {
+        "configured_keys_count": len(keys),
+        "primary_model": settings.LLM_MODEL,
+        "fallback_model": settings.LLM_FALLBACK_MODEL,
+        **_GEMINI_METRICS,
+    }
+
+
+def _iter_gemini_candidates() -> list[tuple[int, str, str]]:
+    """Build ordered (slot_index, model_name, api_key) fallback schedule without exposing raw keys."""
+    keys = settings.gemini_api_keys_list
+    if not keys:
+        return []
+    models = [settings.LLM_MODEL]
+    fb_model = (settings.LLM_FALLBACK_MODEL or "").strip()
+    if fb_model and fb_model not in models:
+        models.append(fb_model)
+    attempts: list[tuple[int, str, str]] = []
+    for m in models:
+        for idx, k in enumerate(keys, start=1):
+            attempts.append((idx, m, k))
+    return attempts
+
+
+def _mask_key(k: str) -> str:
+    return f"{k[:6]}..len{len(k)}" if len(k) > 8 else "***"
 
 
 def is_gemini_provider() -> bool:
@@ -54,8 +95,35 @@ def _get_openai_client():
     )
 
 
-def _configure_gemini():
-    genai.configure(api_key=settings.LLM_API_KEY)
+def _configure_gemini(api_key: Optional[str] = None):
+    key = api_key or (settings.gemini_api_keys_list[0] if settings.gemini_api_keys_list else settings.LLM_API_KEY)
+    genai.configure(api_key=key)
+
+
+async def _httpx_gemini_generate_content(
+    *,
+    api_key: str,
+    model_name: str,
+    contents: list[dict[str, Any]],
+    system_prompt: Optional[str] = None,
+) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    payload: dict[str, Any] = {"contents": contents}
+    if system_prompt:
+        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.post(
+            url,
+            params={"key": api_key},
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    cands = data.get("candidates") or []
+    if not cands:
+        return ""
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
 
 
 async def run_chat_with_tools(
@@ -395,60 +463,80 @@ async def _run_gemini_chat(
     tool_executor: ToolExecutor,
     max_calls: int,
 ) -> str:
-    _configure_gemini()
-    model = genai.GenerativeModel(
-        model_name=settings.LLM_MODEL,
-        system_instruction=system_prompt,
-        tools=[{"function_declarations": tool_definitions}] if tool_definitions else None,
-    )
+    attempts = _iter_gemini_candidates()
+    if not attempts:
+        raise RuntimeError("No Gemini API keys configured.")
 
     chat_history = []
     for msg in history:
         role = "user" if msg.get("role", "").lower() == "user" else "model"
         chat_history.append({"role": role, "parts": [msg.get("content", "")]})
 
-    chat = model.start_chat(history=chat_history)
-    response = chat.send_message(user_message)
-
-    calls = 0
-    while calls < max_calls:
-        if not (response.candidates and response.candidates[0].content.parts):
-            break
-        part = response.candidates[0].content.parts[0]
-        if not (
-            hasattr(part, "function_call")
-            and part.function_call
-            and getattr(part.function_call, "name", "")
-        ):
-            break
-
-        fn_name = part.function_call.name
-        fn_args = dict(part.function_call.args) if part.function_call.args else {}
+    last_exc: Optional[Exception] = None
+    for attempt_pos, (slot_idx, model_name, api_key) in enumerate(attempts):
         try:
-            tool_res = await tool_executor(fn_name, fn_args)
-        except Exception as e:
-            tool_res = {"error": str(e)}
-
-        response = chat.send_message(
-            genai.protos.Part(
-                function_response=genai.protos.FunctionResponse(
-                    name=fn_name,
-                    response={"result": json.dumps(tool_res, default=str)[:3000]},
+            async with _GEMINI_LOCK:
+                _configure_gemini(api_key)
+                model = genai.GenerativeModel(
+                    model_name=model_name,
+                    system_instruction=system_prompt,
+                    tools=[{"function_declarations": tool_definitions}] if tool_definitions else None,
                 )
-            )
-        )
-        calls += 1
+                chat = model.start_chat(history=chat_history)
+                response = chat.send_message(user_message)
 
-    try:
-        return response.text or ""
-    except Exception:
-        if response.candidates and response.candidates[0].content.parts:
-            return getattr(response.candidates[0].content.parts[0], "text", "") or ""
-        return ""
+            calls = 0
+            while calls < max_calls:
+                if not (response.candidates and response.candidates[0].content.parts):
+                    break
+                part = response.candidates[0].content.parts[0]
+                if not (
+                    hasattr(part, "function_call")
+                    and part.function_call
+                    and getattr(part.function_call, "name", "")
+                ):
+                    break
+
+                fn_name = part.function_call.name
+                fn_args = dict(part.function_call.args) if part.function_call.args else {}
+                try:
+                    tool_res = await tool_executor(fn_name, fn_args)
+                except Exception as e:
+                    tool_res = {"error": str(e)}
+
+                async with _GEMINI_LOCK:
+                    _configure_gemini(api_key)
+                    response = chat.send_message(
+                        genai.protos.Part(
+                            function_response=genai.protos.FunctionResponse(
+                                name=fn_name,
+                                response={"result": json.dumps(tool_res, default=str)[:3000]},
+                            )
+                        )
+                    )
+                calls += 1
+
+            _GEMINI_METRICS["last_active_slot"] = slot_idx
+            _GEMINI_METRICS["last_active_model"] = model_name
+            if attempt_pos > 0:
+                _GEMINI_METRICS["fallback_activations"] += 1
+
+            try:
+                return response.text or ""
+            except Exception:
+                if response.candidates and response.candidates[0].content.parts:
+                    return getattr(response.candidates[0].content.parts[0], "text", "") or ""
+                return ""
+        except Exception as exc:
+            last_exc = exc
+            _GEMINI_METRICS["last_error"] = f"slot {slot_idx} ({model_name}): {type(exc).__name__}"
+            continue
+
+    raise last_exc or RuntimeError("All Gemini API key/model attempts failed.")
 
 
 async def generate_text(prompt: str, system_prompt: Optional[str] = None) -> str:
-    """Generate a single text completion from the configured LLM provider (with OpenRouter fallback)."""
+    """Generate text from Gemini (trying primary + fallback keys/models), OpenAI-compatible, or optional OpenRouter."""
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -456,13 +544,28 @@ async def generate_text(prompt: str, system_prompt: Optional[str] = None) -> str
 
     try:
         if is_gemini_provider():
-            _configure_gemini()
-            model = genai.GenerativeModel(
-                model_name=settings.LLM_MODEL,
-                system_instruction=system_prompt,
-            )
-            response = await model.generate_content_async(prompt)
-            return response.text or ""
+            attempts = _iter_gemini_candidates()
+            if not attempts:
+                raise RuntimeError("No Gemini API keys configured.")
+            last_exc: Optional[Exception] = None
+            for attempt_pos, (slot_idx, model_name, api_key) in enumerate(attempts):
+                try:
+                    txt = await _httpx_gemini_generate_content(
+                        api_key=api_key,
+                        model_name=model_name,
+                        contents=[{"role": "user", "parts": [{"text": prompt}]}],
+                        system_prompt=system_prompt,
+                    )
+                    _GEMINI_METRICS["last_active_slot"] = slot_idx
+                    _GEMINI_METRICS["last_active_model"] = model_name
+                    if attempt_pos > 0:
+                        _GEMINI_METRICS["fallback_activations"] += 1
+                    return txt
+                except Exception as exc:
+                    last_exc = exc
+                    _GEMINI_METRICS["last_error"] = f"slot {slot_idx} ({model_name}): {type(exc).__name__}"
+                    continue
+            raise last_exc or RuntimeError("All Gemini key/model attempts failed.")
 
         if AsyncOpenAI is None:
             data = await _httpx_openai_chat_completion(
@@ -496,13 +599,36 @@ async def generate_text(prompt: str, system_prompt: Optional[str] = None) -> str
 
 
 async def generate_vision_text(image_bytes: bytes, mime_type: str, prompt: str) -> str:
-    """Run vision-language extraction on an image with the configured LLM provider."""
+    """Run vision-language extraction with automatic Gemini multi-key/model fallback."""
     if is_gemini_provider():
-        _configure_gemini()
-        model = genai.GenerativeModel(model_name=settings.LLM_MODEL)
-        image_part = {"mime_type": mime_type, "data": image_bytes}
-        response = await model.generate_content_async([image_part, prompt])
-        return response.text or ""
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        contents = [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": mime_type, "data": b64}},
+                    {"text": prompt},
+                ],
+            }
+        ]
+        last_exc: Optional[Exception] = None
+        for attempt_pos, (slot_idx, model_name, api_key) in enumerate(_iter_gemini_candidates()):
+            try:
+                txt = await _httpx_gemini_generate_content(
+                    api_key=api_key,
+                    model_name=model_name,
+                    contents=contents,
+                )
+                _GEMINI_METRICS["last_active_slot"] = slot_idx
+                _GEMINI_METRICS["last_active_model"] = model_name
+                if attempt_pos > 0:
+                    _GEMINI_METRICS["fallback_activations"] += 1
+                return txt
+            except Exception as exc:
+                last_exc = exc
+                _GEMINI_METRICS["last_error"] = f"slot {slot_idx} ({model_name}): {type(exc).__name__}"
+                continue
+        raise last_exc or RuntimeError("All Gemini vision attempts failed.")
 
     client = _get_openai_client()
     b64 = base64.b64encode(image_bytes).decode("utf-8")

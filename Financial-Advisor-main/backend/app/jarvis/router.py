@@ -317,6 +317,11 @@ async def decide_approval(
         )
         return {"approval": claimed, "executed": False, "result": None}
 
+    await emit_run_event(
+        run_id=claimed["run_id"], user_id=current_user["_id"],
+        event_type="approval.executing", step_id=claimed["step_id"],
+        payload={"approval_id": approval_id}, db=db,
+    )
     exec_result = await execute_approved_proposal(
         claimed_proposal=claimed,
         effective_args=effective_args,
@@ -473,7 +478,7 @@ async def get_proactive_feed(
 
 @router.post("/voice/session")
 async def create_voice_session(
-    provider: str = Query("browser", pattern="^(browser|openai_realtime)$"),
+    provider: str = Query("browser", pattern="^(browser|gemini|openai_realtime)$"),
     current_user: dict = Depends(get_current_user),
 ):
     return await issue_voice_session_info(provider)

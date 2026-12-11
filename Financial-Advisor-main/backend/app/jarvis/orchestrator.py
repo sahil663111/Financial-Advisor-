@@ -458,7 +458,7 @@ async def _node_synthesize(state: JarvisGraphState) -> dict[str, Any]:
         deterministic_text = plan.direct_response
 
     final_text = deterministic_text
-    if (settings.LLM_API_KEY or settings.OPENROUTER_API_KEY) and len(steps) >= 1 and any(s.get("tool") == "agent.delegate_specialist" for s in steps):
+    if (settings.gemini_api_keys_list or settings.LLM_API_KEY or settings.OPENROUTER_API_KEY) and len(steps) >= 1 and any(s.get("tool") == "agent.delegate_specialist" for s in steps):
         try:
             llm_out = await generate_text(
                 f"Summarize these verified financial results concisely in Indian ₹ without inventing any numbers:\n{deterministic_text}",

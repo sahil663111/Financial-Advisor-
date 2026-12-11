@@ -54,3 +54,14 @@ Auditing the prior implementation identified concrete bugs along the live browse
 - `npx tsc --noEmit`: **0 errors**.
 - `npx eslint src/contexts/JarvisContext.tsx src/components/jarvis src/lib/jarvis src/app/layout.tsx src/app/individual/expenses/page.tsx src/app/individual/ai-lab/page.tsx`: **0 errors, 0 warnings**.
 - `npm run build`: **Succeeded (`50/50` static/dynamic routes)**.
+
+## 7. Multi-Key Gemini Failover & Gemini-First Voice Verification
+- **Configured Slot Layout (Untracked `backend/.env`)**: `1` primary Gemini key (`LLM_API_KEY`) + `4` fallback Gemini keys (`LLM_FALLBACK_API_KEYS`), `LLM_MODEL=gemini-3.6-flash`, `LLM_FALLBACK_MODEL=gemini-3.5-flash-lite`, zero OpenAI key required.
+- **Live Gemini Primary & Failover Verification**:
+  - `CONFIGURED_KEYS: 5`, `MODELS: gemini-3.6-flash -> fallback -> gemini-3.5-flash-lite`
+  - Primary call: `GEMINI_PRIMARY_LIVE_OK` (`last_active_slot=1`, `last_active_model=gemini-3.6-flash`, `fallback_activations=0`)
+  - Forced failure on slot 1 -> automatic failover: `GEMINI_FALLBACK_LIVE_OK` (`last_active_slot=2`, `last_active_model=gemini-3.5-flash-lite`, `fallback_activations=1`)
+- **Automated Regression Suite (Post Multi-Key Update)**:
+  - `pytest tests/ -v --tb=short`: **48 passed, 0 failed** (`123.43s`), including deterministic 5-key failover verification and `POST /api/v1/jarvis/voice/session?provider=gemini` readiness assertions.
+  - `scripts/eval_jarvis.py`: **330/330** (`0` failures; `p50=0.194 ms`, `p95=3.04 ms`).
+  - `scripts/eval_jarvis_v2.py`: **300/300** (`0` failures; `p50=0.067 ms`, `p95=0.38 ms`).
