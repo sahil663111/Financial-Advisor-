@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { dashboard as dashboardApi } from '@/lib/api';
 import { formatINR, formatPct, formatMonth, getHealthColor, GOAL_ICONS, CATEGORY_COLORS } from '@/lib/utils';
 import type { DashboardData } from '@/types';
@@ -8,7 +9,7 @@ import {
   AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer, PieChart, Pie, Cell
 } from 'recharts';
-import { TrendingUp, TrendingDown, ArrowRight, AlertCircle, Shield, Target } from 'lucide-react';
+import { TrendingUp, TrendingDown, ArrowRight, AlertCircle, Shield, Target, Sparkles, Database, Repeat } from 'lucide-react';
 
 function MetricCard({
   label, value, change, icon, color = 'text-white'
@@ -81,12 +82,20 @@ const CustomTooltip = ({ active, payload, label }: any) => {
 
 export default function DashboardPage() {
   const [data, setData] = useState<DashboardData | null>(null);
+  const [decisionIntel, setDecisionIntel] = useState<any>(null);
+  const [showEvidence, setShowEvidence] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    dashboardApi.get()
-      .then((d: any) => setData(d))
+    Promise.all([
+      dashboardApi.get(),
+      dashboardApi.decisionIntelligence().catch(() => null),
+    ])
+      .then(([d, di]: any[]) => {
+        setData(d);
+        setDecisionIntel(di);
+      })
       .catch((e: any) => setError(e.message || 'Failed to load dashboard'))
       .finally(() => setLoading(false));
   }, []);
@@ -293,6 +302,125 @@ export default function DashboardPage() {
           )}
         </div>
       </div>
+
+      {/* Decision Intelligence: Reverse Goal Planner, Evidence & Recurring */}
+      {decisionIntel && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="card lg:col-span-2 space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                <Sparkles size={16} className="text-indigo-400" />
+                Reverse Goal Planner (Bootstrap 2,000 Paths)
+              </h2>
+              <button
+                onClick={() => setShowEvidence((v) => !v)}
+                className="text-xs text-indigo-400 hover:text-indigo-300 flex items-center gap-1"
+              >
+                <Database size={12} /> {showEvidence ? 'Hide Evidence' : 'Show Evidence'}
+              </button>
+            </div>
+
+            {decisionIntel.reverse_plans?.length > 0 ? (
+              <div className="space-y-4">
+                {decisionIntel.reverse_plans.slice(0, 2).map((plan: any) => (
+                  <div key={plan.goal_id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-white">{plan.goal_name}</p>
+                        <p className="text-xs text-slate-400">
+                          Baseline success: <span className="text-white font-semibold">{plan.baseline_scenario?.success_probability}%</span>
+                          {' → '}Adjusted: <span className="text-emerald-400 font-semibold">{plan.adjusted_scenario?.success_probability}%</span>
+                        </p>
+                      </div>
+                      <span className={`badge text-xs border ${
+                        plan.feasible_within_budget
+                          ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
+                          : 'text-amber-400 bg-amber-500/10 border-amber-500/30'
+                      }`}>
+                        {plan.feasible_within_budget ? 'Feasible in Budget' : 'Needs Timeline / Income Shift'}
+                      </span>
+                    </div>
+
+                    {plan.required_extra_monthly_saving > 0 && (
+                      <p className="text-xs text-slate-300">
+                        Minimum extra saving needed: <span className="font-mono font-semibold text-indigo-300">{formatINR(plan.required_extra_monthly_saving)}/mo</span>
+                      </p>
+                    )}
+
+                    {plan.infeasibility_reason && (
+                      <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2.5">
+                        {plan.infeasibility_reason}
+                      </p>
+                    )}
+
+                    {plan.category_adjustments?.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {plan.category_adjustments.slice(0, 4).map((adj: any) => (
+                          <div key={adj.category} className="rounded-lg bg-slate-800/50 px-3 py-2 flex justify-between text-xs">
+                            <span className="text-slate-300">{adj.category}</span>
+                            <span className="text-emerald-400 font-mono">−{formatINR(adj.recommended_monthly_cut)}/mo ({adj.cut_pct}%)</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {showEvidence && plan.evidence && (
+                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3 text-xs text-slate-400 space-y-1">
+                        <p className="text-slate-300 font-medium">Evidence &amp; Assumptions</p>
+                        <p>
+                          Sources: {plan.evidence.income_record_count} income records, {plan.evidence.expense_record_count} expense records ({plan.evidence.history_months} months) · Method: {plan.evidence.simulation_method}
+                        </p>
+                        <p>
+                          Locked essential categories: {plan.evidence.locked_categories?.join(', ') || 'None'} · Unallocated surplus: {formatINR(plan.evidence.unallocated_monthly_surplus)}/mo
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-sm text-slate-400 py-4">
+                Add a goal on the <Link href="/individual/goals" className="text-indigo-400 underline">Goals page</Link> to run reverse budget planning.
+              </div>
+            )}
+          </div>
+
+          <div className="card space-y-4">
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <Repeat size={16} className="text-amber-400" />
+              Recurring Commitments
+            </h2>
+            {decisionIntel.recurring_obligations?.recurring_items?.length > 0 ? (
+              <div className="space-y-3">
+                <div className="rounded-xl bg-slate-800/50 p-3 flex justify-between text-xs">
+                  <span className="text-slate-400">Monthly Commitment</span>
+                  <span className="text-white font-mono font-semibold">
+                    {formatINR(decisionIntel.recurring_obligations.monthly_recurring_commitment)}
+                  </span>
+                </div>
+                {decisionIntel.recurring_obligations.recurring_items.slice(0, 4).map((item: any) => (
+                  <div key={item.merchant_key} className="rounded-xl border border-slate-800 p-3 text-xs space-y-1">
+                    <div className="flex justify-between">
+                      <span className="text-white font-medium truncate">{item.name}</span>
+                      <span className="text-slate-200 font-mono">{formatINR(item.latest_amount)}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-500">
+                      <span>{item.cadence} · {item.occurrences}x</span>
+                      {item.price_hike_detected && (
+                        <span className="text-amber-400">+{item.price_change_pct}% hike</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 py-4">
+                No recurring bills or subscriptions detected yet (requires 2+ periodic charges).
+              </p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

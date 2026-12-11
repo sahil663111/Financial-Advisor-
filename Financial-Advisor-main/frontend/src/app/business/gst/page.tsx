@@ -129,7 +129,7 @@ export default function GSTPage() {
                   <YAxis tickFormatter={v => formatINR(v, true)} tick={{ fontSize: 11, fill: 'rgb(100,116,139)' }} width={64} />
                   <Tooltip
                     contentStyle={{ background: 'rgb(15,23,42)', border: '1px solid rgb(51,65,85)', borderRadius: 12 }}
-                    formatter={(v: number, name: string) => [formatINR(v), name]}
+                    formatter={(v, name) => [formatINR(Number(v ?? 0)), String(name ?? '')]}
                   />
                   <Legend formatter={v => v === 'output_gst' ? 'Output GST' : v === 'input_itc' ? 'Input ITC' : 'Net Liability'} />
                   <Bar dataKey="output_gst" name="output_gst" fill="#6366f1" radius={[3, 3, 0, 0]} />

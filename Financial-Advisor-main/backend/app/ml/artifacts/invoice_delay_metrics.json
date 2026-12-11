@@ -1,0 +1,31 @@
+{
+  "model_name": "invoice_payment_delay_gbdt",
+  "model_version": "gbdt-delay-v1",
+  "training_source": "synthetic",
+  "production_activated": false,
+  "trained_at": "2026-12-11T09:04:18.308910",
+  "total_samples": 900,
+  "train_samples": 720,
+  "holdout_samples": 180,
+  "holdout_mae_days": 3.349,
+  "baseline_median_mae_days": 5.743,
+  "mae_improvement_days": 2.394,
+  "holdout_rmse_days": 4.288,
+  "holdout_r2": 0.6554,
+  "late_classification_accuracy": 0.7722,
+  "late_roc_auc": 0.8441,
+  "median_baseline_delay_days": 5.8,
+  "feature_importances": {
+    "customer_hist_avg_delay": 0.684,
+    "customer_invoice_count": 0.0606,
+    "amount": 0.0596,
+    "log_amount": 0.0542,
+    "line_item_count": 0.0492,
+    "is_quarter_end": 0.0377,
+    "customer_hist_late_rate": 0.0208,
+    "issue_month": 0.0195,
+    "payment_terms_days": 0.0084,
+    "gst_pct": 0.0059
+  },
+  "disclaimer": "Synthetic demonstration pipeline only \u2014 not validated on real customer invoices."
+}

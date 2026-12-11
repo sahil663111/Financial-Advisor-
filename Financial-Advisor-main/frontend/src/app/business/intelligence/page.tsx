@@ -6,7 +6,7 @@ import { formatINR, formatDate } from '@/lib/utils';
 import {
   TrendingUp, AlertTriangle, ShieldCheck, Activity,
   BrainCircuit, Search, CheckCircle2, DollarSign, RefreshCw,
-  Play, Sliders, X, XCircle, HelpCircle
+  Play, Sliders, X, XCircle, HelpCircle, Clock, ShieldAlert, GitCompare
 } from 'lucide-react';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid,
@@ -101,6 +101,21 @@ export default function BusinessIntelligencePage() {
   const [scenarioForecast, setScenarioForecast] = useState<any>(null);
   const [simulating, setSimulating] = useState(false);
 
+  // Invoice Delay ML + Stress Test + Reconciliation state
+  const [invoiceDelays, setInvoiceDelays] = useState<any>(null);
+  const [trainingDelay, setTrainingDelay] = useState(false);
+  const [stressResult, setStressResult] = useState<any>(null);
+  const [stressLoading, setStressLoading] = useState(false);
+  const [stressRevShock, setStressRevShock] = useState('-20');
+  const [stressDelayDays, setStressDelayDays] = useState('21');
+  const [stressExtraPayroll, setStressExtraPayroll] = useState('0');
+
+  const [reconDesc, setReconDesc] = useState('');
+  const [reconAmount, setReconAmount] = useState('');
+  const [reconDir, setReconDir] = useState('CREDIT');
+  const [reconResult, setReconResult] = useState<any>(null);
+  const [reconLoading, setReconLoading] = useState(false);
+
   // Resolve org first
   useEffect(() => {
     orgApi.listOrganizations().then((orgs: any) => {
@@ -113,11 +128,12 @@ export default function BusinessIntelligencePage() {
     setLoading(true);
     const newErrors: Record<string, string> = {};
 
-    const [fData, aData, cData, hData] = await Promise.allSettled([
+    const [fData, aData, cData, hData, dData] = await Promise.allSettled([
       businessML.getForecast(id),
       businessML.getAnomalies(id),
       businessML.getCreditRisk(id),
       businessML.getHealthScore(id),
+      businessML.getInvoiceDelays(id),
     ]);
 
     if (fData.status === 'fulfilled') setForecast(fData.value);
@@ -131,6 +147,8 @@ export default function BusinessIntelligencePage() {
 
     if (hData.status === 'fulfilled') setHealthScore(hData.value);
     else newErrors.health = (hData.reason as any)?.message || 'Health score unavailable';
+
+    if (dData.status === 'fulfilled') setInvoiceDelays(dData.value);
 
     setErrors(newErrors);
     setLoading(false);
@@ -170,6 +188,71 @@ export default function BusinessIntelligencePage() {
     setRevChange('0');
     setExpChange('0');
     setNewFixedCost('0');
+  };
+
+  const handleTrainDelayModel = async () => {
+    if (!orgId) return;
+    setTrainingDelay(true);
+    try {
+      await businessML.trainInvoiceDelays(orgId);
+      const refreshed = await businessML.getInvoiceDelays(orgId);
+      setInvoiceDelays(refreshed);
+    } catch (err: any) {
+      alert(err.message || 'Training requires at least 20 paid invoices');
+    } finally {
+      setTrainingDelay(false);
+    }
+  };
+
+  const handleRunStressTest = async () => {
+    if (!orgId) return;
+    setStressLoading(true);
+    try {
+      const res = await businessML.runStressTest(orgId, {
+        revenue_shock_pct: parseFloat(stressRevShock) || 0,
+        invoice_delay_shock_days: parseInt(stressDelayDays, 10) || 0,
+        extra_monthly_payroll: parseFloat(stressExtraPayroll) || 0,
+        horizon_months: 3,
+      });
+      setStressResult(res);
+    } catch (err: any) {
+      alert(err.message || 'Stress test failed');
+    } finally {
+      setStressLoading(false);
+    }
+  };
+
+  const handleSuggestRecon = async () => {
+    if (!orgId || !reconDesc.trim() || !reconAmount) return;
+    setReconLoading(true);
+    try {
+      const res = await businessML.suggestReconciliation(orgId, {
+        date: new Date().toISOString(),
+        amount: parseFloat(reconAmount),
+        description: reconDesc,
+        direction: reconDir,
+      });
+      setReconResult(res);
+    } catch (err: any) {
+      alert(err.message || 'Reconciliation lookup failed');
+    } finally {
+      setReconLoading(false);
+    }
+  };
+
+  const handleReconFeedback = async (cand: any, accepted: boolean) => {
+    if (!orgId) return;
+    try {
+      await businessML.reconciliationFeedback(orgId, {
+        transaction_description: reconDesc,
+        transaction_amount: parseFloat(reconAmount) || 0,
+        candidate_type: cand.candidate_type,
+        candidate_id: cand.candidate_id,
+        candidate_label: cand.candidate_label,
+        accepted,
+      });
+      await handleSuggestRecon();
+    } catch {}
   };
 
   if (!orgId && !loading) return (
@@ -520,8 +603,194 @@ export default function BusinessIntelligencePage() {
                 </button>
               </div>
             </div>
+
+            {/* Rolling-Origin Backtest Metadata */}
+            {forecast?.model_metadata?.revenue_candidates?.length > 0 && (
+              <div className="card mt-6 space-y-3">
+                <h2 className="text-sm font-semibold text-white">Forecast Model Selection (Rolling-Origin Backtest)</h2>
+                <p className="text-xs text-slate-400">
+                  Selected: <span className="text-indigo-300 font-semibold">{forecast.model_metadata.revenue_model}</span> (Revenue MAE: {formatINR(forecast.model_metadata.revenue_backtest_mae || 0)}) ·{' '}
+                  <span className="text-indigo-300 font-semibold">{forecast.model_metadata.expense_model}</span> (Expense MAE: {formatINR(forecast.model_metadata.expense_backtest_mae || 0)})
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {forecast.model_metadata.revenue_candidates.map((c: any) => (
+                    <div key={c.model} className="rounded-lg bg-slate-800/50 border border-slate-800 p-2 text-xs">
+                      <p className="text-slate-300 font-medium truncate">{c.model}</p>
+                      <p className="text-slate-500 font-mono">MAE {formatINR(c.mae, true)}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
+        </div>
+      )}
+
+      {/* Invoice Payment-Delay ML + Stress Testing + Reconciliation */}
+      {!loading && orgId && (
+        <div className="space-y-6">
+          {/* Invoice Payment-Delay ML */}
+          {invoiceDelays && (
+            <div className="card space-y-4">
+              <div className="flex items-center justify-between flex-wrap gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                    <Clock size={16} className="text-amber-400" />
+                    ML Invoice Payment-Delay Predictor
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Source: <span className="text-slate-200 font-medium">{invoiceDelays.model_info?.training_source}</span> ·{' '}
+                    Holdout MAE: {invoiceDelays.model_info?.holdout_mae_days}d (baseline {invoiceDelays.model_info?.baseline_median_mae_days}d) ·{' '}
+                    {invoiceDelays.model_info?.production_activated ? 'Production Real Model' : 'Synthetic Preview (Activation Blocked)'}
+                  </p>
+                </div>
+                <button
+                  onClick={handleTrainDelayModel}
+                  disabled={trainingDelay}
+                  className="btn-secondary text-xs py-1.5 px-3"
+                >
+                  {trainingDelay ? 'Training...' : `Train on Org History (${invoiceDelays.model_info?.org_paid_invoices_available || 0}/20 paid)`}
+                </button>
+              </div>
+
+              {invoiceDelays.predictions?.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 pr-3">Invoice</th>
+                        <th className="py-2 pr-3">Customer</th>
+                        <th className="py-2 pr-3">Amount Due</th>
+                        <th className="py-2 pr-3">Predicted Delay</th>
+                        <th className="py-2 pr-3">Late Prob</th>
+                        <th className="py-2">Risk Tier</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {invoiceDelays.predictions.slice(0, 8).map((p: any) => (
+                        <tr key={p.invoice_id}>
+                          <td className="py-2 pr-3 font-mono text-white">{p.invoice_number}</td>
+                          <td className="py-2 pr-3 text-slate-300">{p.customer_name}</td>
+                          <td className="py-2 pr-3 font-mono text-white">{formatINR(p.amount_due)}</td>
+                          <td className="py-2 pr-3 font-mono text-amber-300">{p.predicted_delay_days} days</td>
+                          <td className="py-2 pr-3 font-mono text-slate-300">{(p.late_probability * 100).toFixed(0)}%</td>
+                          <td className="py-2">
+                            <span className={`badge text-[10px] border ${
+                              p.risk_tier === 'HIGH'
+                                ? 'text-red-400 border-red-500/30 bg-red-500/10'
+                                : p.risk_tier === 'MEDIUM'
+                                ? 'text-amber-400 border-amber-500/30 bg-amber-500/10'
+                                : 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10'
+                            }`}>
+                              {p.risk_tier}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">No open invoices pending collection.</p>
+              )}
+            </div>
+          )}
+
+          {/* Business Stress Test & Self-Learning Reconciliation */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="card space-y-4">
+              <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                <ShieldAlert size={16} className="text-red-400" />
+                Cash-Flow Early Warning &amp; Stress Lab
+              </h2>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="input-label">Rev Shock (%)</label>
+                  <input type="number" className="input" value={stressRevShock} onChange={(e) => setStressRevShock(e.target.value)} />
+                </div>
+                <div>
+                  <label className="input-label">AR Delay (+d)</label>
+                  <input type="number" className="input" value={stressDelayDays} onChange={(e) => setStressDelayDays(e.target.value)} />
+                </div>
+                <div>
+                  <label className="input-label">New Payroll (₹)</label>
+                  <input type="number" className="input" value={stressExtraPayroll} onChange={(e) => setStressExtraPayroll(e.target.value)} />
+                </div>
+              </div>
+              <button onClick={handleRunStressTest} disabled={stressLoading} className="btn-primary text-xs py-2 px-4">
+                {stressLoading ? 'Running...' : 'Run 3-Month Stress Test'}
+              </button>
+              {stressResult && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Min Stressed Cash</span>
+                    <span className={`font-mono font-bold ${stressResult.shortage_detected ? 'text-red-400' : 'text-emerald-400'}`}>
+                      {formatINR(stressResult.min_stressed_cash)}
+                    </span>
+                  </div>
+                  <p className="text-slate-300">
+                    {stressResult.shortage_detected
+                      ? `⚠️ Cash shortage detected in Month ${stressResult.warning_lead_time_months}.`
+                      : '✅ Cash stays positive under this stress scenario.'}
+                  </p>
+                  {stressResult.drivers?.map((d: string, i: number) => (
+                    <p key={i} className="text-slate-400">• {d}</p>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="card space-y-4">
+              <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                <GitCompare size={16} className="text-indigo-400" />
+                Self-Learning Reconciliation Assistant
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  type="text"
+                  className="input sm:col-span-2"
+                  placeholder="Bank narration (e.g. NEFT Acme Tech)"
+                  value={reconDesc}
+                  onChange={(e) => setReconDesc(e.target.value)}
+                />
+                <input
+                  type="number"
+                  className="input"
+                  placeholder="Amount ₹"
+                  value={reconAmount}
+                  onChange={(e) => setReconAmount(e.target.value)}
+                />
+              </div>
+              <div className="flex items-center gap-3">
+                <select className="input w-36" value={reconDir} onChange={(e) => setReconDir(e.target.value)}>
+                  <option value="CREDIT">Credit (Inflow)</option>
+                  <option value="DEBIT">Debit (Outflow)</option>
+                </select>
+                <button onClick={handleSuggestRecon} disabled={reconLoading} className="btn-primary text-xs py-2 px-4">
+                  {reconLoading ? 'Matching...' : 'Suggest Matches'}
+                </button>
+              </div>
+              {reconResult?.suggestions?.length > 0 && (
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {reconResult.suggestions.map((s: any) => (
+                    <div key={`${s.candidate_type}-${s.candidate_id}`} className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-white font-medium">{s.candidate_type}: {s.candidate_label}</p>
+                        <p className="text-slate-400">
+                          {formatINR(s.candidate_amount)} · Confidence {(s.confidence * 100).toFixed(0)}%
+                        </p>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button onClick={() => void handleReconFeedback(s, true)} className="btn-primary text-[11px] py-1 px-2">Approve</button>
+                        <button onClick={() => void handleReconFeedback(s, false)} className="btn-secondary text-[11px] py-1 px-2 text-red-400">Reject</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

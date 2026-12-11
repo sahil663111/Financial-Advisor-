@@ -8,7 +8,7 @@ import {
   LayoutDashboard, TrendingUp, Receipt, Users, Building2,
   Briefcase, FileText, ShoppingCart, BarChart3, Bot, LogOut,
   Menu, Wallet, Brain, Settings, Bell, X, AlertTriangle,
-  CheckCircle, Info, CreditCard
+  CheckCircle, Info, CreditCard, GitMerge
 } from 'lucide-react';
 import { businessOrg as orgApi, businessNotifications as notifApi } from '@/lib/api';
 
@@ -201,6 +201,7 @@ const BUSINESS_NAV = [
       { href: '/business/reports',    icon: BarChart3,    label: 'Financial Reports' },
       { href: '/business/intelligence',icon: Brain,       label: 'ML Intelligence' },
       { href: '/business/credit',     icon: Briefcase,    label: 'Credit & Loans' },
+      { href: '/individual/twin',     icon: GitMerge,     label: 'Financial Twin' },
       { href: '/business/ai-cfo',     icon: Bot,          label: 'AI CFO' },
     ],
   },

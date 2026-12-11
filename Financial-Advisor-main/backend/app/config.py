@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # AI
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gemini-3.6-flash"
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_MODEL: str = "qwen/qwen3.8-27b:free"
 
     # External Projects
     LIQUIDITY_PROJECT_URL: str = ""

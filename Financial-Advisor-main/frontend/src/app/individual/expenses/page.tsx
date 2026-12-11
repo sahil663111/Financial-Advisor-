@@ -24,12 +24,14 @@ function ExpenseForm({ expense, onSave, onCancel }: {
   });
   const [saving, setSaving] = useState(false);
   const [classifying, setClassifying] = useState(false);
+  const [mlPrediction, setMlPrediction] = useState<{ category: string; confidence: number; needs_review?: boolean; source?: string } | null>(null);
 
   const autoClassify = async () => {
     if (!form.description) return;
     setClassifying(true);
     try {
       const result: any = await expensesApi.classify(form.description);
+      setMlPrediction(result);
       setForm(prev => ({ ...prev, category: result.category }));
     } catch {}
     setClassifying(false);
@@ -39,6 +41,13 @@ function ExpenseForm({ expense, onSave, onCancel }: {
     e.preventDefault();
     setSaving(true);
     try {
+      if (mlPrediction && form.category !== mlPrediction.category && form.description) {
+        await expensesApi.classifyFeedback({
+          text: form.description,
+          corrected_category: String(form.category),
+          expense_id: expense?._id,
+        }).catch(() => {});
+      }
       await onSave({ ...form, amount: parseFloat(form.amount as string), date: new Date(form.date).toISOString() });
     } finally {
       setSaving(false);
@@ -69,6 +78,12 @@ function ExpenseForm({ expense, onSave, onCancel }: {
             {classifying ? '...' : '🤖 Auto'}
           </button>
         </div>
+        {mlPrediction && (
+          <p className={`text-[11px] mt-1 ${mlPrediction.needs_review ? 'text-amber-400' : 'text-emerald-400'}`}>
+            ML predicted {mlPrediction.category} ({Math.round(mlPrediction.confidence * 100)}% confidence · {mlPrediction.source}).
+            {mlPrediction.needs_review ? ' Low confidence — please confirm; changing category trains the model.' : ' Changing category teaches the model.'}
+          </p>
+        )}
       </div>
       <div className="grid grid-cols-2 gap-4">
         <div>

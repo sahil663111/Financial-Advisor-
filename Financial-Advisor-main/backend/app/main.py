@@ -21,6 +21,7 @@ from app.individual.retirement.router import router as retirement_router
 from app.individual.financial_health.router import router as financial_health_router
 from app.individual.ai.router import router as ai_router
 from app.business.router import router as business_router
+from app.twin.router import router as twin_router
 
 
 import asyncio
@@ -87,6 +88,9 @@ app.include_router(ai_router, prefix=f"{API_V1}/individual")
 
 # Business
 app.include_router(business_router, prefix=f"{API_V1}")
+
+# Personal-Business Financial Twin
+app.include_router(twin_router, prefix=f"{API_V1}")
 
 
 @app.get("/")

@@ -410,8 +410,8 @@ export default function TaxPage() {
                           border: '1px solid rgb(51,65,85)',
                           borderRadius: 12,
                         }}
-                        formatter={(v: number, name: string) => [
-                          formatINR(v),
+                        formatter={(v, name) => [
+                          formatINR(Number(v ?? 0)),
                           name === 'output_gst'
                             ? 'Output GST'
                             : name === 'input_itc'

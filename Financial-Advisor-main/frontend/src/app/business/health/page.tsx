@@ -279,7 +279,7 @@ export default function BusinessHealthPage() {
                     tickLine={false} width={36} />
                   <Tooltip
                     contentStyle={{ background: 'rgb(15,23,42)', border: '1px solid rgb(51,65,85)', borderRadius: 12 }}
-                    formatter={(v: number) => [`${v}/100`, 'Health Score']}
+                    formatter={(v) => [`${Number(v ?? 0)}/100`, 'Health Score']}
                   />
                   <Line type="monotone" dataKey="score" stroke="#6366f1"
                     strokeWidth={2} dot={{ r: 4, fill: '#6366f1' }} />

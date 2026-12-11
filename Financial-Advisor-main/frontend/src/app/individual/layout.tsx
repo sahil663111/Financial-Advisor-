@@ -8,7 +8,7 @@ import {
   LayoutDashboard, TrendingUp, CreditCard, Receipt, PieChart,
   Target, Sunset, Heart, Bot, Building2, Users, FileText,
   ShoppingCart, BarChart3, ChevronDown, ChevronRight, LogOut,
-  Menu, X, Briefcase, Wallet, DollarSign
+  Menu, X, Briefcase, Wallet, DollarSign, GitMerge, ShieldCheck
 } from 'lucide-react';
 
 const INDIVIDUAL_NAV = [
@@ -46,7 +46,9 @@ const INDIVIDUAL_NAV = [
     label: 'Insights',
     items: [
       { href: '/individual/financial-health', icon: Heart, label: 'Financial Health' },
+      { href: '/individual/twin', icon: GitMerge, label: 'Financial Twin' },
       { href: '/individual/ai-advisor', icon: Bot, label: 'AI Advisor' },
+      { href: '/individual/security', icon: ShieldCheck, label: 'Security & Sessions' },
     ],
   },
 ];

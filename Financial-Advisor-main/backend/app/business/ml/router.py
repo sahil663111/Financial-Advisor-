@@ -9,12 +9,19 @@ from app.business.ml.schemas import (
     ResolveAnomalyRequest,
     CreditRiskResponse,
     ScenarioRequest,
-    HealthScoreResponse
+    HealthScoreResponse,
+    StressTestRequest,
+    ReconciliationTransactionInput,
+    ReconciliationFeedbackRequest,
 )
 from app.business.ml import forecasting_service
 from app.business.ml import anomaly_service
 from app.business.ml import credit_risk_service
 from app.business.ml import health_score_service
+from app.business.ml import invoice_delay_service
+from app.business.ml import reconciliation_service
+from app.business.ml import stress_service
+from app.ml.recurring.detector import detect_recurring_expenses
 
 router = APIRouter(tags=["Business - ML Intelligence"])
 
@@ -82,3 +89,62 @@ async def get_health_score(
     Calculates the composite Business Health Score.
     """
     return await health_score_service.calculate_health_score(ctx.org_id, db)
+
+
+@router.get("/organizations/{org_id}/ml/invoice-delays")
+async def get_invoice_delay_predictions(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Predict expected payment delays and overdue probabilities on open invoices."""
+    return await invoice_delay_service.predict_open_invoices(ctx.org_id, db)
+
+
+@router.post("/organizations/{org_id}/ml/invoice-delays/train")
+async def train_invoice_delay_model(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Train organization-specific invoice payment-delay model on real paid invoices."""
+    return await invoice_delay_service.train_org_invoice_delay_model(ctx.org_id, db)
+
+
+@router.get("/organizations/{org_id}/ml/recurring")
+async def get_business_recurring_expenses(
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Detect recurring vendor bills & business subscriptions."""
+    cursor = db.biz_expenses.find({"org_id": ctx.org_id, "status": {"$ne": "REJECTED"}}).sort("date", 1).limit(500)
+    items = [doc async for doc in cursor]
+    return detect_recurring_expenses(items)
+
+
+@router.post("/organizations/{org_id}/ml/reconciliation/suggest")
+async def suggest_reconciliation(
+    req: ReconciliationTransactionInput,
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Suggest candidate invoice/bill/journal matches for a bank transaction."""
+    return await reconciliation_service.suggest_reconciliation_matches(ctx.org_id, req, db)
+
+
+@router.post("/organizations/{org_id}/ml/reconciliation/feedback")
+async def submit_reconciliation_feedback(
+    req: ReconciliationFeedbackRequest,
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Record human approval/rejection feedback for reconciliation matches."""
+    return await reconciliation_service.record_reconciliation_feedback(ctx.org_id, ctx.user_id, req, db)
+
+
+@router.post("/organizations/{org_id}/ml/stress-test")
+async def run_stress_test(
+    req: StressTestRequest,
+    ctx: OrgContext = Depends(require_org_member),
+    db=Depends(get_db),
+):
+    """Run cash-flow early warning and shock stress test."""
+    return await stress_service.run_business_stress_test(ctx.org_id, req, db)

@@ -44,11 +44,19 @@ async def get_current_user(
     if not user_id:
         raise unauthorized()
 
+    # Enforce session revocation when token carries a session ID
+    session_id = payload.get("sid")
+    if session_id:
+        session = await db.auth_sessions.find_one({"session_id": session_id, "user_id": user_id})
+        if not session or session.get("is_revoked"):
+            raise unauthorized("Session has been revoked")
+
     user = await db.users.find_one({"_id": ObjectId(user_id)})
     if not user or not user.get("is_active"):
         raise unauthorized()
 
     user["_id"] = str(user["_id"])
+    user["_session_id"] = session_id
     return user
 
 

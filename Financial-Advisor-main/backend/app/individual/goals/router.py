@@ -1,14 +1,60 @@
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends
 from bson import ObjectId
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.auth.dependencies import get_current_user
 from app.database import get_db
-from app.utils.exceptions import not_found
+from app.utils.exceptions import not_found, bad_request
+from app.ml.goal_model.simulator import (
+    ESSENTIAL_DEFAULT_CATEGORIES,
+    simulate_goal_bootstrap,
+    compute_reverse_goal_plan,
+)
 
 router = APIRouter(prefix="/goals", tags=["Individual - Goals"])
+
+
+class ReversePlanRequest(BaseModel):
+    locked_categories: list[str] = Field(default_factory=lambda: sorted(ESSENTIAL_DEFAULT_CATEGORIES))
+    target_success_prob_pct: float = Field(default=80.0, ge=50.0, le=95.0)
+    max_category_cut_pct: float = Field(default=45.0, ge=5.0, le=85.0)
+    extra_income_monthly: float = Field(default=0.0, ge=0.0)
+
+
+async def _load_user_cashflow_history(user_id: str, db, months_back: int = 6):
+    start = datetime.utcnow() - timedelta(days=months_back * 31)
+    incomes = [doc async for doc in db.income.find({"user_id": user_id, "date": {"$gte": start}})]
+    expenses = [doc async for doc in db.expenses.find({"user_id": user_id, "date": {"$gte": start}})]
+
+    inc_by_month: dict[str, float] = {}
+    exp_by_month: dict[str, float] = {}
+    cat_totals: dict[str, float] = {}
+
+    for doc in incomes:
+        dt = doc.get("date")
+        if isinstance(dt, datetime):
+            key = dt.strftime("%Y-%m")
+            inc_by_month[key] = inc_by_month.get(key, 0.0) + float(doc.get("amount", 0.0) or 0.0)
+
+    for doc in expenses:
+        dt = doc.get("date")
+        amt = float(doc.get("amount", 0.0) or 0.0)
+        cat = (doc.get("category") or "OTHER").upper()
+        if isinstance(dt, datetime):
+            key = dt.strftime("%Y-%m")
+            exp_by_month[key] = exp_by_month.get(key, 0.0) + amt
+        cat_totals[cat] = cat_totals.get(cat, 0.0) + amt
+
+    all_months = sorted(set(list(inc_by_month.keys()) + list(exp_by_month.keys())))
+    inc_series = [inc_by_month.get(m, 0.0) for m in all_months]
+    exp_series = [exp_by_month.get(m, 0.0) for m in all_months]
+
+    denom_months = max(1, len(all_months))
+    cat_monthly_avg = {cat: round(total / denom_months, 2) for cat, total in cat_totals.items()}
+    counts = {"income_records": len(incomes), "expense_records": len(expenses)}
+    return inc_series, exp_series, cat_monthly_avg, counts
 
 
 class GoalRequest(BaseModel):
@@ -161,6 +207,8 @@ async def get_goal_projection(
     current_user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    if not ObjectId.is_valid(goal_id):
+        raise bad_request("Invalid goal ID")
     goal = await db.financial_goals.find_one(
         {"_id": ObjectId(goal_id), "user_id": current_user["_id"]}
     )
@@ -170,4 +218,69 @@ async def get_goal_projection(
         goal["target_amount"], goal["current_amount"], goal["target_date"],
         goal.get("inflation_rate", 6.0), goal.get("expected_return", 12.0),
         goal.get("monthly_contribution", 0),
+    )
+
+
+@router.get("/{goal_id}/simulate")
+async def simulate_goal_bootstrap_endpoint(
+    goal_id: str,
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Run 2,000-path paired block bootstrap simulation for this goal."""
+    if not ObjectId.is_valid(goal_id):
+        raise bad_request("Invalid goal ID")
+    goal = await db.financial_goals.find_one(
+        {"_id": ObjectId(goal_id), "user_id": current_user["_id"]}
+    )
+    if not goal:
+        raise not_found("Goal")
+
+    inc_series, exp_series, _, counts = await _load_user_cashflow_history(current_user["_id"], db)
+    months_rem = max(1, int((goal["target_date"] - datetime.utcnow()).days / 30))
+    sim = simulate_goal_bootstrap(
+        target_amount=goal["target_amount"],
+        current_amount=goal.get("current_amount", 0.0),
+        months_remaining=months_rem,
+        inflation_rate=goal.get("inflation_rate", 6.0),
+        expected_return=goal.get("expected_return", 12.0),
+        monthly_contribution=goal.get("monthly_contribution", 0.0),
+        monthly_income_series=inc_series,
+        monthly_expense_series=exp_series,
+    )
+    sim["evidence"] = {
+        **counts,
+        "history_months": len(inc_series),
+        "simulation_method": "paired_block_bootstrap_2000_paths",
+    }
+    return sim
+
+
+@router.post("/{goal_id}/reverse-plan")
+async def reverse_plan_goal(
+    goal_id: str,
+    req: ReversePlanRequest = ReversePlanRequest(),
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Find minimal feasible budget changes or timeline extension to achieve this goal."""
+    if not ObjectId.is_valid(goal_id):
+        raise bad_request("Invalid goal ID")
+    goal = await db.financial_goals.find_one(
+        {"_id": ObjectId(goal_id), "user_id": current_user["_id"]}
+    )
+    if not goal:
+        raise not_found("Goal")
+
+    inc_series, exp_series, cat_avg, counts = await _load_user_cashflow_history(current_user["_id"], db)
+    return compute_reverse_goal_plan(
+        goal=goal,
+        monthly_income_series=inc_series,
+        monthly_expense_series=exp_series,
+        category_monthly_avg=cat_avg,
+        locked_categories=req.locked_categories,
+        target_success_prob_pct=req.target_success_prob_pct,
+        max_category_cut_pct=req.max_category_cut_pct,
+        extra_income_monthly=req.extra_income_monthly,
+        evidence_counts=counts,
     )

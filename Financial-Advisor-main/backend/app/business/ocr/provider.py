@@ -24,7 +24,7 @@ class MockOCRProvider(OCRProvider):
 class GeminiOCRProvider(OCRProvider):
     def __init__(self):
         genai.configure(api_key=settings.LLM_API_KEY)
-        self.model = genai.GenerativeModel("gemini-1.5-flash")
+        self.model = genai.GenerativeModel(settings.LLM_MODEL)
 
     async def extract_receipt_data(self, image_bytes: bytes, mime_type: str) -> dict:
         prompt = (

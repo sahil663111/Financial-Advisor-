@@ -48,11 +48,54 @@ def _balance_delta(account_type: str, debit: float, credit: float) -> float:
     return round(credit - debit, _ROUNDING)
 
 
-async def _next_entry_number(org_id: str, db) -> str:
-    """Generate sequential JE number: JE-YYYY-NNNN."""
+async def _next_entry_number(org_id: str, db, session=None) -> str:
+    """Generate race-safe sequential JE number: JE-YYYY-NNNN."""
     year = datetime.utcnow().year
-    count = await db.journal_entries.count_documents({"org_id": org_id})
-    return f"JE-{year}-{count + 1:04d}"
+    counter_id = f"je:{org_id}:{year}"
+    try:
+        from pymongo import ReturnDocument
+        doc = await db.counters.find_one_and_update(
+            {"_id": counter_id},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        seq = int(doc["seq"])
+        return f"JE-{year}-{seq:04d}"
+    except Exception:
+        count = await db.journal_entries.count_documents({"org_id": org_id})
+        return f"JE-{year}-{count + 1:04d}"
+
+
+async def _run_atomic(db, fn):
+    """
+    Execute an async operation inside a MongoDB multi-document transaction
+    when running on a replica set; falls back cleanly on standalone/mock DBs.
+    """
+    client = getattr(db, "client", None)
+    start_session = getattr(client, "start_session", None)
+    if callable(start_session):
+        try:
+            async with await client.start_session() as session:
+                try:
+                    async with session.start_transaction():
+                        return await fn(session)
+                except (NotImplementedError, Exception) as tx_err:
+                    msg = str(tx_err).lower()
+                    if isinstance(tx_err, NotImplementedError) or any(
+                        tok in msg for tok in ("transaction", "replica set", "not supported", "does not support")
+                    ):
+                        return await fn(None)
+                    raise
+        except (NotImplementedError, Exception) as sess_err:
+            msg = str(sess_err).lower()
+            if isinstance(sess_err, NotImplementedError) or any(
+                tok in msg for tok in ("transaction", "replica set", "not supported", "does not support", "start_session")
+            ):
+                return await fn(None)
+            raise
+    return await fn(None)
 
 
 # ── Create ────────────────────────────────────────────────────────────────────
@@ -67,6 +110,7 @@ async def create_journal_entry(
     """
     Validate, balance-check, persist a journal entry, and update account balances.
     Raises 400 if debits ≠ credits (hard accounting constraint).
+    Uses MongoDB transactions when available, with compensating rollback otherwise.
     """
     # ── 1. Balance check ──────────────────────────────────────────────────────
     total_debit = round(sum(l.debit for l in data.lines), _ROUNDING)
@@ -93,10 +137,8 @@ async def create_journal_entry(
     if missing:
         raise bad_request(f"Unknown or inactive account codes: {', '.join(missing)}")
 
-    # ── 3. Persist journal entry ──────────────────────────────────────────────
+    # ── 3. Persist journal entry & update balances atomically ─────────────────
     now = datetime.utcnow()
-    entry_number = await _next_entry_number(org_id, db)
-
     line_docs = []
     for line in data.lines:
         acc = account_docs[line.account_code]
@@ -109,39 +151,60 @@ async def create_journal_entry(
             "credit": line.credit,
         })
 
-    entry_doc = {
-        "org_id": org_id,
-        "entry_number": entry_number,
-        "date": data.date,
-        "description": data.description,
-        "reference": data.reference,
-        "status": JournalStatus.POSTED.value,
-        "total_debit": total_debit,
-        "total_credit": total_credit,
-        "lines": line_docs,
-        "tags": data.tags,
-        "created_by": user_id,
-        "created_at": now,
-        "posted_at": now,
-        "voided_at": None,
-        "void_reason": None,
-        "reversing_entry_id": None,
-    }
+    async def _op(session):
+        entry_number = await _next_entry_number(org_id, db, session=session)
+        entry_doc = {
+            "org_id": org_id,
+            "entry_number": entry_number,
+            "date": data.date,
+            "description": data.description,
+            "reference": data.reference,
+            "status": JournalStatus.POSTED.value,
+            "total_debit": total_debit,
+            "total_credit": total_credit,
+            "lines": line_docs,
+            "tags": data.tags,
+            "created_by": user_id,
+            "created_at": now,
+            "posted_at": now,
+            "voided_at": None,
+            "void_reason": None,
+            "reversing_entry_id": None,
+        }
+        res = await db.journal_entries.insert_one(entry_doc, session=session)
+        entry_id = str(res.inserted_id)
 
-    result = await db.journal_entries.insert_one(entry_doc)
-    entry_id = str(result.inserted_id)
+        applied_deltas: list[tuple[str, float]] = []
+        try:
+            for line in data.lines:
+                acc = account_docs[line.account_code]
+                delta = _balance_delta(acc["account_type"], line.debit, line.credit)
+                await db.accounts.update_one(
+                    {"org_id": org_id, "code": line.account_code},
+                    {
+                        "$inc": {"current_balance": delta},
+                        "$set": {"updated_at": now},
+                    },
+                    session=session,
+                )
+                applied_deltas.append((line.account_code, delta))
+        except Exception:
+            if session is None:
+                # Compensating rollback on non-transactional stores
+                for code, delta in applied_deltas:
+                    await db.accounts.update_one(
+                        {"org_id": org_id, "code": code},
+                        {"$inc": {"current_balance": -delta}},
+                    )
+                await db.journal_entries.delete_one({"_id": res.inserted_id})
+            raise
 
-    # ── 4. Update account balances atomically ─────────────────────────────────
-    for line in data.lines:
-        acc = account_docs[line.account_code]
-        delta = _balance_delta(acc["account_type"], line.debit, line.credit)
-        await db.accounts.update_one(
-            {"org_id": org_id, "code": line.account_code},
-            {
-                "$inc": {"current_balance": delta},
-                "$set": {"updated_at": now},
-            },
-        )
+        entry_doc["_id"] = entry_id
+        return entry_doc
+
+    entry_doc = await _run_atomic(db, _op)
+    entry_id = entry_doc["_id"]
+    entry_number = entry_doc["entry_number"]
 
     await log_action(
         db,
@@ -236,82 +299,118 @@ async def void_journal_entry(
     request=None,
 ) -> dict:
     """
-    Void a POSTED journal entry by:
-    1. Marking original entry as VOID
-    2. Creating a reversing entry (all debits/credits flipped) — so account
-       balances remain correct via the normal balance-update path.
+    Void a POSTED journal entry atomically:
+    1. Atomically claim the POSTED entry (preventing concurrent double-voids)
+    2. Create a reversing entry (all debits/credits flipped)
+    3. Update account balances and finalize VOID status
     Financial records are never deleted.
     """
-    entry = await db.journal_entries.find_one(
+    if not ObjectId.is_valid(entry_id):
+        raise bad_request("Invalid journal entry ID")
+
+    existing = await db.journal_entries.find_one(
         {"_id": ObjectId(entry_id), "org_id": org_id}
     )
-    if not entry:
+    if not existing:
         raise not_found("Journal entry")
 
-    if entry["status"] == JournalStatus.VOID.value:
+    if existing["status"] == JournalStatus.VOID.value:
         raise bad_request("This journal entry is already voided")
 
-    if entry["status"] == JournalStatus.DRAFT.value:
+    if existing["status"] == JournalStatus.DRAFT.value:
         raise bad_request("Draft entries cannot be voided — delete them instead")
 
     now = datetime.utcnow()
 
-    # ── Create reversing entry ─────────────────────────────────────────────
-    rev_lines = [
-        {
-            "account_code": l["account_code"],
-            "account_name": l["account_name"],
-            "account_type": l["account_type"],
-            "description": f"VOID: {l.get('description') or entry['description']}",
-            "debit": l["credit"],    # flip
-            "credit": l["debit"],    # flip
-        }
-        for l in entry["lines"]
-    ]
-
-    rev_number = await _next_entry_number(org_id, db)
-    rev_doc = {
-        "org_id": org_id,
-        "entry_number": rev_number,
-        "date": now,
-        "description": f"VOID of {entry['entry_number']}: {reason}",
-        "reference": entry.get("reference"),
-        "status": JournalStatus.POSTED.value,
-        "total_debit": entry["total_credit"],   # flipped totals
-        "total_credit": entry["total_debit"],
-        "lines": rev_lines,
-        "tags": ["void", "reversal"],
-        "created_by": user_id,
-        "created_at": now,
-        "posted_at": now,
-        "voided_at": None,
-        "void_reason": None,
-        "reversing_entry_id": None,
-        "reverses_entry_id": entry_id,
-    }
-    rev_result = await db.journal_entries.insert_one(rev_doc)
-    rev_id = str(rev_result.inserted_id)
-
-    # ── Update balances via reversing lines ────────────────────────────────
-    for line in rev_lines:
-        delta = _balance_delta(line["account_type"], line["debit"], line["credit"])
-        await db.accounts.update_one(
-            {"org_id": org_id, "code": line["account_code"]},
-            {"$inc": {"current_balance": delta}, "$set": {"updated_at": now}},
+    async def _void_op(session):
+        from pymongo import ReturnDocument
+        claimed = await db.journal_entries.find_one_and_update(
+            {"_id": ObjectId(entry_id), "org_id": org_id, "status": JournalStatus.POSTED.value},
+            {"$set": {"status": "VOIDING", "updated_at": now}},
+            return_document=ReturnDocument.BEFORE,
+            session=session,
         )
+        if not claimed:
+            raise bad_request("This journal entry is already voided or currently being voided")
 
-    # ── Mark original as VOID ──────────────────────────────────────────────
-    await db.journal_entries.update_one(
-        {"_id": ObjectId(entry_id)},
-        {
-            "$set": {
-                "status": JournalStatus.VOID.value,
-                "voided_at": now,
-                "void_reason": reason,
-                "reversing_entry_id": rev_id,
+        rev_lines = [
+            {
+                "account_code": l["account_code"],
+                "account_name": l["account_name"],
+                "account_type": l["account_type"],
+                "description": f"VOID: {l.get('description') or claimed['description']}",
+                "debit": l["credit"],
+                "credit": l["debit"],
             }
-        },
-    )
+            for l in claimed["lines"]
+        ]
+
+        rev_number = await _next_entry_number(org_id, db, session=session)
+        rev_doc = {
+            "org_id": org_id,
+            "entry_number": rev_number,
+            "date": now,
+            "description": f"VOID of {claimed['entry_number']}: {reason}",
+            "reference": claimed.get("reference"),
+            "status": JournalStatus.POSTED.value,
+            "total_debit": claimed["total_credit"],
+            "total_credit": claimed["total_debit"],
+            "lines": rev_lines,
+            "tags": ["void", "reversal"],
+            "created_by": user_id,
+            "created_at": now,
+            "posted_at": now,
+            "voided_at": None,
+            "void_reason": None,
+            "reversing_entry_id": None,
+            "reverses_entry_id": entry_id,
+        }
+
+        applied_deltas: list[tuple[str, float]] = []
+        rev_inserted_id = None
+        try:
+            rev_result = await db.journal_entries.insert_one(rev_doc, session=session)
+            rev_inserted_id = rev_result.inserted_id
+            rev_id = str(rev_inserted_id)
+
+            for line in rev_lines:
+                delta = _balance_delta(line["account_type"], line["debit"], line["credit"])
+                await db.accounts.update_one(
+                    {"org_id": org_id, "code": line["account_code"]},
+                    {"$inc": {"current_balance": delta}, "$set": {"updated_at": now}},
+                    session=session,
+                )
+                applied_deltas.append((line["account_code"], delta))
+
+            await db.journal_entries.update_one(
+                {"_id": ObjectId(entry_id)},
+                {
+                    "$set": {
+                        "status": JournalStatus.VOID.value,
+                        "voided_at": now,
+                        "void_reason": reason,
+                        "reversing_entry_id": rev_id,
+                    }
+                },
+                session=session,
+            )
+            return claimed, rev_id
+        except Exception:
+            if session is None:
+                for code, delta in applied_deltas:
+                    await db.accounts.update_one(
+                        {"org_id": org_id, "code": code},
+                        {"$inc": {"current_balance": -delta}},
+                    )
+                if rev_inserted_id is not None:
+                    await db.journal_entries.delete_one({"_id": rev_inserted_id})
+                await db.journal_entries.update_one(
+                    {"_id": ObjectId(entry_id)},
+                    {"$set": {"status": JournalStatus.POSTED.value}},
+                )
+            raise
+
+    entry, rev_id = await _run_atomic(db, _void_op)
 
     await log_action(
         db,

@@ -49,3 +49,19 @@ class AuthResponse(BaseModel):
     message: str
     access_token: Optional[str] = None
     refresh_token: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    user_agent: Optional[str] = None
+    ip_address: Optional[str] = None
+    created_at: datetime
+    last_used_at: Optional[datetime] = None
+    expires_at: datetime
+    is_current: bool = False
+    is_revoked: bool = False

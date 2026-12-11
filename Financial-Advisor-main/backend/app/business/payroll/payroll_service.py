@@ -96,6 +96,7 @@ async def run_payroll(
         for k in totals:
             if k in summary:
                 totals[k] = round(totals[k] + summary[k], 2)
+        totals["gross"] = round(totals["gross"] + summary.get("gross_salary", 0.0), 2)
 
     payroll_doc = {
         "org_id":                  org_id,
@@ -212,7 +213,8 @@ async def mark_payroll_paid(
     totals = run["totals"]
 
     # Post payment journal: DR Salaries Payable / CR Bank
-    try:
+    has_coa = await db.accounts.count_documents({"org_id": org_id, "is_active": True}) > 0
+    if has_coa and totals.get("net_salary", 0) > 0:
         await create_journal_entry(
             org_id=org_id, user_id=user_id,
             data=CreateJournalEntryRequest(
@@ -236,8 +238,6 @@ async def mark_payroll_paid(
             ),
             db=db, request=request,
         )
-    except Exception as e:
-        print(f"[payroll_service] payment journal failed: {e}")
 
     await db.payroll_runs.update_one(
         {"_id": ObjectId(run_id)},
@@ -330,75 +330,80 @@ async def _post_payroll_journal(
     CR  ESIC Payable           esic_employee + esic_employer
     CR  Salaries Payable       net_salary
     """
-    try:
-        lines = []
-
-        # Debit side
-        if totals.get("gross", 0) > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["salary_expense_account"],
-                description=f"Gross salaries — {period_label}",
-                debit=totals["gross"], credit=0.0,
-            ))
-        if totals.get("pf_employer", 0) > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["pf_expense_account"],
-                description=f"Employer PF — {period_label}",
-                debit=totals["pf_employer"], credit=0.0,
-            ))
-        if totals.get("esic_employer", 0) > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["esic_expense_account"],
-                description=f"Employer ESIC — {period_label}",
-                debit=totals["esic_employer"], credit=0.0,
-            ))
-
-        # Credit side
-        total_pf  = round(totals.get("pf_employee", 0) + totals.get("pf_employer", 0), 2)
-        total_esic = round(totals.get("esic_employee", 0) + totals.get("esic_employer", 0), 2)
-
-        if totals.get("tds", 0) > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["tds_payable_account"],
-                description=f"TDS payable — {period_label}",
-                debit=0.0, credit=totals["tds"],
-            ))
-        if total_pf > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["pf_payable_account"],
-                description=f"PF payable — {period_label}",
-                debit=0.0, credit=total_pf,
-            ))
-        if total_esic > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["esic_payable_account"],
-                description=f"ESIC payable — {period_label}",
-                debit=0.0, credit=total_esic,
-            ))
-        if totals.get("net_salary", 0) > 0:
-            lines.append(JournalLineRequest(
-                account_code=run["salary_payable_account"],
-                description=f"Net salaries payable — {period_label}",
-                debit=0.0, credit=totals["net_salary"],
-            ))
-
-        if not lines:
-            return None
-
-        entry = await create_journal_entry(
-            org_id=org_id, user_id=user_id,
-            data=CreateJournalEntryRequest(
-                date=run.get("payment_date", datetime.utcnow()),
-                description=f"Payroll — {period_label}",
-                reference=f"PAYROLL-{run.get('period_year')}-{run.get('period_month'):02d}",
-                lines=lines,
-            ),
-            db=db, request=request,
-        )
-        return str(entry["_id"])
-    except Exception as e:
-        print(f"[payroll_service] journal post failed: {e}")
+    has_coa = await db.accounts.count_documents({"org_id": org_id, "is_active": True}) > 0
+    if not has_coa:
         return None
+
+    lines = []
+
+    gross = round(totals.get("gross", 0) or sum(i.get("gross_salary", 0) for i in run.get("items", [])), 2)
+    other_ded = round(totals.get("other_deductions", 0), 2)
+    pt = round(totals.get("professional_tax", 0), 2)
+
+    # Debit side
+    if gross > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["salary_expense_account"],
+            description=f"Gross salaries — {period_label}",
+            debit=gross, credit=0.0,
+        ))
+    if totals.get("pf_employer", 0) > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["pf_expense_account"],
+            description=f"Employer PF — {period_label}",
+            debit=round(totals["pf_employer"], 2), credit=0.0,
+        ))
+    if totals.get("esic_employer", 0) > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["esic_expense_account"],
+            description=f"Employer ESIC — {period_label}",
+            debit=round(totals["esic_employer"], 2), credit=0.0,
+        ))
+
+    # Credit side
+    total_pf = round(totals.get("pf_employee", 0) + totals.get("pf_employer", 0), 2)
+    total_esic = round(totals.get("esic_employee", 0) + totals.get("esic_employer", 0), 2)
+    statutory_and_other = round(totals.get("tds", 0) + pt + other_ded, 2)
+
+    if statutory_and_other > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["tds_payable_account"],
+            description=f"TDS / PT / deductions payable — {period_label}",
+            debit=0.0, credit=statutory_and_other,
+        ))
+    if total_pf > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["pf_payable_account"],
+            description=f"PF payable — {period_label}",
+            debit=0.0, credit=total_pf,
+        ))
+    if total_esic > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["esic_payable_account"],
+            description=f"ESIC payable — {period_label}",
+            debit=0.0, credit=total_esic,
+        ))
+    if totals.get("net_salary", 0) > 0:
+        lines.append(JournalLineRequest(
+            account_code=run["salary_payable_account"],
+            description=f"Net salaries payable — {period_label}",
+            debit=0.0, credit=round(totals["net_salary"], 2),
+        ))
+
+    if not lines:
+        return None
+
+    entry = await create_journal_entry(
+        org_id=org_id, user_id=user_id,
+        data=CreateJournalEntryRequest(
+            date=run.get("payment_date") or datetime.utcnow(),
+            description=f"Payroll — {period_label}",
+            reference=f"PAYROLL-{run.get('period_year')}-{run.get('period_month'):02d}",
+            lines=lines,
+        ),
+        db=db, request=request,
+    )
+    return str(entry["_id"])
 
 
 from typing import Optional

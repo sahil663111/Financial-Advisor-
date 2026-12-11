@@ -302,7 +302,7 @@ async def get_financial_ratios(org_id: str, db) -> dict:
         # Efficiency
         "receivable_days": {
             "label":       "Receivable Days (DSO)",
-            "value":       round(safe_div(receivables, revenue / 365), 0) if revenue > 0 else None,
+            "value":       round(safe_div(receivables, revenue / 365) or 0.0, 0) if revenue > 0 else None,
             "unit":        "days",
             "benchmark":   "Lower is better (<45 days)",
             "category":    "Efficiency",
@@ -310,7 +310,7 @@ async def get_financial_ratios(org_id: str, db) -> dict:
         },
         "payable_days": {
             "label":       "Payable Days (DPO)",
-            "value":       round(safe_div(payables, expenses / 365), 0) if expenses > 0 else None,
+            "value":       round(safe_div(payables, expenses / 365) or 0.0, 0) if expenses > 0 else None,
             "unit":        "days",
             "benchmark":   "Higher gives more cash flexibility",
             "category":    "Efficiency",

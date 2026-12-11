@@ -32,15 +32,34 @@ export const tokenStore = {
   },
 };
 
+async function _tryRefreshToken(): Promise<boolean> {
+  const refresh = tokenStore.getRefresh();
+  try {
+    const res = await fetch(`${API_V1}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(refresh ? { refresh_token: refresh } : {}),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data?.access_token) tokenStore.set(data.access_token);
+    if (data?.refresh_token) tokenStore.setRefresh(data.refresh_token);
+    return Boolean(data?.access_token);
+  } catch {
+    return false;
+  }
+}
+
 async function request<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  _retried = false
 ): Promise<T> {
   const url = `${API_V1}${path}`;
   const token = tokenStore.get();
 
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(options.headers as Record<string, string> || {}),
   };
 
@@ -52,6 +71,13 @@ async function request<T>(
     ...options,
     headers,
   });
+
+  if (res.status === 401 && !_retried && !path.startsWith('/auth/login') && !path.startsWith('/auth/register') && !path.startsWith('/auth/refresh')) {
+    const refreshed = await _tryRefreshToken();
+    if (refreshed) {
+      return request<T>(path, options, true);
+    }
+  }
 
   if (!res.ok) {
     let detail: string = `Request failed: ${res.status}`;
@@ -106,13 +132,21 @@ export const auth = {
 
   me: () => request('/auth/me'),
   updateMe: (data: object) => request('/auth/me', { method: 'PUT', body: JSON.stringify(data) }),
-  refresh: () => request('/auth/refresh', { method: 'POST' }),
+  refresh: () => _tryRefreshToken(),
+  sessions: () => request<any[]>('/auth/sessions'),
+  revokeSession: (sessionId: string) => request(`/auth/sessions/${sessionId}`, { method: 'DELETE' }),
+  logoutAll: async () => {
+    const res = await request('/auth/logout-all', { method: 'POST' });
+    tokenStore.clear();
+    return res;
+  },
 };
 
 // ─── Individual Dashboard ─────────────────────────────────────────────────────
 // Backend: prefix="/dashboard", route="/" → full path = /dashboard/
 export const dashboard = {
   get: () => request('/individual/dashboard/'),
+  decisionIntelligence: () => request<any>('/individual/dashboard/decision-intelligence'),
 };
 
 // ─── Income ───────────────────────────────────────────────────────────────────
@@ -138,6 +172,10 @@ export const expenses = {
   update: (id: string, data: object) => request(`/individual/expenses/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   delete: (id: string) => request(`/individual/expenses/${id}`, { method: 'DELETE' }),
   classify: (text: string) => request('/individual/expenses/classify', { method: 'POST', body: JSON.stringify({ text }) }),
+  classifyFeedback: (data: { text: string; corrected_category: string; expense_id?: string }) =>
+    request('/individual/expenses/classify/feedback', { method: 'POST', body: JSON.stringify(data) }),
+  classifierInfo: () => request<any>('/individual/expenses/classifier/info'),
+  recurring: () => request<any>('/individual/expenses/recurring'),
   analytics: (months = 6) => request(`/individual/expenses/analytics?months=${months}`),
   anomalies: () => request('/individual/expenses/anomalies'),
 };
@@ -176,6 +214,9 @@ export const goals = {
   update: (id: string, data: object) => request(`/individual/goals/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   delete: (id: string) => request(`/individual/goals/${id}`, { method: 'DELETE' }),
   projection: (id: string) => request(`/individual/goals/${id}/projection`),
+  simulate: (id: string) => request<any>(`/individual/goals/${id}/simulate`),
+  reversePlan: (id: string, data?: object) =>
+    request<any>(`/individual/goals/${id}/reverse-plan`, { method: 'POST', body: JSON.stringify(data || {}) }),
 };
 
 // ─── Retirement ───────────────────────────────────────────────────────────────
@@ -813,6 +854,44 @@ export const businessML = {
 
   getHealthScore: (orgId: string) =>
     request<any>(`/business/organizations/${orgId}/ml/health-score`),
+
+  getInvoiceDelays: (orgId: string) =>
+    request<any>(`/business/organizations/${orgId}/ml/invoice-delays`),
+
+  trainInvoiceDelays: (orgId: string) =>
+    request<any>(`/business/organizations/${orgId}/ml/invoice-delays/train`, { method: 'POST' }),
+
+  getRecurring: (orgId: string) =>
+    request<any>(`/business/organizations/${orgId}/ml/recurring`),
+
+  suggestReconciliation: (orgId: string, data: object) =>
+    request<any>(`/business/organizations/${orgId}/ml/reconciliation/suggest`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  reconciliationFeedback: (orgId: string, data: object) =>
+    request<any>(`/business/organizations/${orgId}/ml/reconciliation/feedback`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  runStressTest: (orgId: string, data: object) =>
+    request<any>(`/business/organizations/${orgId}/ml/stress-test`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+};
+
+// ─── Personal-Business Financial Twin ─────────────────────────────────────────
+export const twinApi = {
+  listLinks: () => request<any[]>('/twin/links'),
+  upsertLink: (data: object) => request<any>('/twin/links', { method: 'POST', body: JSON.stringify(data) }),
+  revokeLink: (orgId: string) => request<any>(`/twin/links/${orgId}`, { method: 'DELETE' }),
+  simulate: (data: object) => request<any>('/twin/simulate', { method: 'POST', body: JSON.stringify(data) }),
+  listProposals: (orgId?: string) => request<any[]>(`/twin/proposals${orgId ? `?org_id=${orgId}` : ''}`),
+  decideProposal: (proposalId: string, data: { decision: string; note?: string }) =>
+    request<any>(`/twin/proposals/${proposalId}/decide`, { method: 'POST', body: JSON.stringify(data) }),
 };
 
 // ─── Business AI CFO & Notifications (Phase 8) ────────────────────────────────

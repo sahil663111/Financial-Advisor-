@@ -23,109 +23,118 @@ async def get_cash_flow(
     end_date: datetime,
 ) -> dict:
     """
-    Build cash flow statement from journal entries for the given period.
-    Uses indirect method: starts with net income, adjusts for non-cash items.
+    Build direct Cash Flow Statement from actual CASH/BANK movements in POSTED
+    journal entries for the period.
+    Unpaid accrual entries (e.g. DR Accounts Receivable / CR Revenue) do NOT touch
+    CASH/BANK accounts and therefore are NOT counted as cash inflow until paid.
     """
-    # ── Fetch all POSTED journal lines for the period ─────────────────────────
-    entry_pipeline = [
-        {
-            "$match": {
-                "org_id": org_id,
-                "status": "POSTED",
-                "date": {"$gte": start_date, "$lte": end_date},
-            }
-        },
-        {"$unwind": "$lines"},
-        {
-            "$lookup": {
-                "from": "accounts",
-                "let": {"code": "$lines.account_code", "oid": "$org_id"},
-                "pipeline": [
-                    {"$match": {
-                        "$expr": {
-                            "$and": [
-                                {"$eq": ["$code", "$$code"]},
-                                {"$eq": ["$org_id", "$$oid"]},
-                            ]
-                        }
-                    }},
-                    {"$project": {"account_type": 1, "account_sub_type": 1, "name": 1}},
-                ],
-                "as": "account_info",
-            }
-        },
-        {"$unwind": "$account_info"},
-        {
-            "$group": {
-                "_id": {
-                    "account_code":    "$lines.account_code",
-                    "account_type":    "$account_info.account_type",
-                    "account_sub_type":"$account_info.account_sub_type",
-                    "account_name":    "$account_info.name",
-                },
-                "total_debit":  {"$sum": "$lines.debit"},
-                "total_credit": {"$sum": "$lines.credit"},
-            }
-        },
-    ]
-    raw = [doc async for doc in db.journal_entries.aggregate(entry_pipeline)]
+    # Fetch all active accounts for this org to classify cash vs counterpart lines
+    account_map: dict[str, dict] = {}
+    async for acc in db.accounts.find({"org_id": org_id}):
+        account_map[acc["code"]] = acc
 
-    operating_in  = 0.0
+    cash_codes = {
+        code for code, acc in account_map.items()
+        if acc.get("account_sub_type") in ("CASH", "BANK")
+    }
+
+    # Fetch POSTED entries in the date window (exclude voided entries)
+    entries = [
+        doc async for doc in db.journal_entries.find({
+            "org_id": org_id,
+            "status": "POSTED",
+            "date": {"$gte": start_date, "$lte": end_date},
+        })
+    ]
+
+    operating_in = 0.0
     operating_out = 0.0
     investing_out = 0.0
-    investing_in  = 0.0
-    financing_in  = 0.0
+    investing_in = 0.0
+    financing_in = 0.0
     financing_out = 0.0
-    op_lines      = []
-    inv_lines     = []
-    fin_lines     = []
+    op_lines = []
+    inv_lines = []
+    fin_lines = []
 
-    for item in raw:
-        acc_type    = item["_id"].get("account_type", "")
-        acc_sub     = item["_id"].get("account_sub_type", "")
-        name        = item["_id"].get("account_name", item["_id"]["account_code"])
-        debit       = round(item["total_debit"], 2)
-        credit      = round(item["total_credit"], 2)
-        net         = round(credit - debit, 2)   # positive = cash inflow
+    for entry in entries:
+        lines = entry.get("lines", [])
+        cash_net = 0.0
+        non_cash_lines = []
+        for line in lines:
+            code = line.get("account_code", "")
+            debit = float(line.get("debit", 0.0) or 0.0)
+            credit = float(line.get("credit", 0.0) or 0.0)
+            if code in cash_codes:
+                # For ASSET (CASH/BANK), debit increases cash, credit decreases cash
+                cash_net += (debit - credit)
+            else:
+                non_cash_lines.append(line)
 
-        if acc_type == "REVENUE":
-            operating_in  += credit
-            op_lines.append({"label": name, "amount": credit, "type": "inflow"})
-        elif acc_type == "EXPENSE":
-            operating_out += debit
-            op_lines.append({"label": name, "amount": debit, "type": "outflow"})
-        elif acc_sub == "FIXED_ASSET":
-            if net < 0:
-                investing_out += abs(net)
-                inv_lines.append({"label": f"Purchase: {name}", "amount": abs(net), "type": "outflow"})
+        cash_net = round(cash_net, 2)
+        # Skip non-cash accrual entries (e.g., unpaid AR invoices) & internal cash-to-cash transfers
+        if abs(cash_net) < 0.005 or not non_cash_lines:
+            continue
+
+        # Classify cash movement using the counterpart non-cash lines in the entry
+        total_counter_weight = sum(abs(float(l.get("debit", 0) or 0) - float(l.get("credit", 0) or 0)) for l in non_cash_lines)
+        if total_counter_weight <= 0:
+            continue
+
+        for line in non_cash_lines:
+            code = line.get("account_code", "")
+            acc = account_map.get(code, {})
+            acc_type = line.get("account_type") or acc.get("account_type", "")
+            acc_sub = acc.get("account_sub_type", "")
+            name = line.get("account_name") or acc.get("name") or code
+            line_weight = abs(float(line.get("debit", 0) or 0) - float(line.get("credit", 0) or 0))
+            allocated = round(abs(cash_net) * (line_weight / total_counter_weight), 2)
+            if allocated <= 0:
+                continue
+
+            is_inflow = cash_net > 0
+
+            if acc_sub == "FIXED_ASSET":
+                if is_inflow:
+                    investing_in += allocated
+                    inv_lines.append({"label": f"Sale: {name}", "amount": allocated, "type": "inflow"})
+                else:
+                    investing_out += allocated
+                    inv_lines.append({"label": f"Purchase: {name}", "amount": allocated, "type": "outflow"})
+            elif acc_sub in ("LOANS", "LONG_TERM_LIABILITY"):
+                if is_inflow:
+                    financing_in += allocated
+                    fin_lines.append({"label": f"Loan proceeds: {name}", "amount": allocated, "type": "inflow"})
+                else:
+                    financing_out += allocated
+                    fin_lines.append({"label": f"Loan repayment: {name}", "amount": allocated, "type": "outflow"})
+            elif acc_sub == "OWNERS_EQUITY" or acc_type == "EQUITY":
+                if is_inflow:
+                    financing_in += allocated
+                    fin_lines.append({"label": f"Capital injection: {name}", "amount": allocated, "type": "inflow"})
+                else:
+                    financing_out += allocated
+                    fin_lines.append({"label": f"Owner withdrawal: {name}", "amount": allocated, "type": "outflow"})
             else:
-                investing_in  += net
-                inv_lines.append({"label": f"Sale: {name}", "amount": net, "type": "inflow"})
-        elif acc_sub in ("LOANS", "LONG_TERM_LIABILITY"):
-            if credit > debit:
-                financing_in  += (credit - debit)
-                fin_lines.append({"label": f"Loan proceeds: {name}", "amount": credit - debit, "type": "inflow"})
-            else:
-                financing_out += (debit - credit)
-                fin_lines.append({"label": f"Loan repayment: {name}", "amount": debit - credit, "type": "outflow"})
-        elif acc_sub == "OWNERS_EQUITY":
-            if credit > debit:
-                financing_in  += (credit - debit)
-                fin_lines.append({"label": f"Capital injection: {name}", "amount": credit - debit, "type": "inflow"})
-            else:
-                financing_out += (debit - credit)
-                fin_lines.append({"label": f"Owner withdrawal: {name}", "amount": debit - credit, "type": "outflow"})
+                # Operating cash flow: collections from AR/Revenue, payments to AP/Expenses/Payroll/Tax
+                if is_inflow:
+                    operating_in += allocated
+                    op_lines.append({"label": name, "amount": allocated, "type": "inflow"})
+                else:
+                    operating_out += allocated
+                    op_lines.append({"label": name, "amount": allocated, "type": "outflow"})
 
     operating_cf = round(operating_in - operating_out, 2)
     investing_cf = round(investing_in - investing_out, 2)
     financing_cf = round(financing_in - financing_out, 2)
-    net_cf       = round(operating_cf + investing_cf + financing_cf, 2)
-    free_cf      = round(operating_cf - investing_out, 2)
+    net_cf = round(operating_cf + investing_cf + financing_cf, 2)
+    free_cf = round(operating_cf - investing_out, 2)
 
     # ── Opening & closing cash balance ────────────────────────────────────────
-    cash_accounts = await db.accounts.find(
-        {"org_id": org_id, "account_sub_type": {"$in": ["CASH", "BANK"]}, "is_active": True}
-    ).to_list(length=None)
+    cash_accounts = [
+        a for a in account_map.values()
+        if a.get("account_sub_type") in ("CASH", "BANK") and a.get("is_active", True)
+    ]
 
     closing_cash = round(sum(a.get("current_balance", 0) for a in cash_accounts), 2)
     opening_cash = round(closing_cash - net_cf, 2)

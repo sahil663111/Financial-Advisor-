@@ -1,0 +1,43 @@
+# End-to-End Security, Correctness & Architecture Audit
+
+## Critical & High-Severity Findings Resolved
+
+1. **Production Database Silent Mock Fallback (`app/database.py`)**
+   - **Risk:** If MongoDB Atlas failed to connect in `production`, `connect_to_mongodb()` previously fell back silently to an ephemeral in-memory `AsyncMongoMockClient`.
+   - **Fix:** Production environment (`ENVIRONMENT == "production"`) now raises `RuntimeError` on connection or index failure; in-memory mock fallback is strictly scoped to non-production environments.
+
+2. **Session Tracking, Refresh Rotation, Reuse Detection & Throttling (`app/auth/`)**
+   - **Risk:** `/auth/refresh` relied only on cookies without rotation, session revocation, or reuse detection; `/login` had no brute-force throttling.
+   - **Fix:** Added `auth_sessions` persistence with `sid`-bound JWTs, refresh token SHA-256 hashing and rotation, automatic session revocation on refresh-token reuse, `GET /auth/sessions`, `DELETE /auth/sessions/{session_id}`, `POST /auth/logout-all`, and a 5-attempt/10-minute per-(email, IP) sliding-window login throttle returning HTTP 429.
+
+3. **Business AI Conversation Cross-Tenant IDOR (`app/business/ai/router.py`)**
+   - **Risk:** `get_messages` and `send_message` queried `biz_ai_messages` and updated `biz_ai_conversations` by `conversation_id` without checking `org_id == ctx.org_id`.
+   - **Fix:** Enforced `ObjectId.is_valid` validation and `{_id, org_id}` ownership verification on both endpoints, plus `org_id` tagging on newly stored messages.
+
+4. **Accrual Revenue Counted as Cash in Cash Flow Statement (`app/business/finance/cashflow_service.py`)**
+   - **Risk:** `get_cash_flow()` summed `REVENUE` credits directly, counting unpaid invoices (`DR AR / CR Revenue`) as operating cash inflows.
+   - **Fix:** Rewrote `get_cash_flow()` to compute direct cash flows strictly from posted journal entries touching `CASH`/`BANK` accounts, allocating movements by counterpart lines so unpaid invoices stay out of cash flow until payment is recorded.
+
+5. **Accounting Journal Atomicity & Concurrent Double-Voiding (`app/business/accounting/journal_service.py`)**
+   - **Risk:** Journal creation and voiding updated balances in a loop without transaction wrapping, compensating rollback, or atomic state claiming, risking partial updates or double-reversal on concurrent void requests.
+   - **Fix:** Wrapped `create_journal_entry` and `void_journal_entry` in MongoDB multi-document transactions when supported, with automatic compensating rollback on standalone/mock stores, atomic `find_one_and_update` status claiming on voiding, and atomic `counters` sequence generation.
+
+6. **Payroll Totals Key Mismatch & Silent Journal Failures (`app/business/payroll/payroll_service.py`)**
+   - **Risk:** `run_payroll()` looked up `"gross"` instead of `"gross_salary"` in `compute_salary_summary()`, leaving `totals["gross"] == 0.0`, while `_post_payroll_journal()` omitted `professional_tax` and `other_deductions` and swallowed exceptions.
+   - **Fix:** Populated `totals["gross"]` from `gross_salary`, included `professional_tax` and `other_deductions` in statutory credits so debits == credits exactly, and surfaced journal errors when COA exists.
+
+7. **Invoice GST Split Rounding & Cancellation Safety (`app/business/sales/invoice_service.py`)**
+   - **Risk:** `cgst` and `sgst` were both rounded independently (`round(gst_amt / 2, 2)`), creating ₹0.01 discrepancies on odd-paisa totals, and paid invoices could be cancelled.
+   - **Fix:** Computed `sgst = round(gst_amt - cgst, 2)` and blocked cancellation of invoices with recorded payments.
+
+8. **Credit Risk & Health Score Null Runway Crash & Metric Key Bug (`app/business/ml/`)**
+   - **Risk:** `calculate_credit_risk()` threw `TypeError` when `runway_months` was `None` (zero net burn); `calculate_health_score()` queried `"net_profit_margin"` instead of `"net_margin"`.
+   - **Fix:** Handled `runway is None` safely across both services and corrected the `"net_margin"` lookup.
+
+9. **Frontend TypeScript & Build Blockers (`frontend/`)**
+   - **Fix:** Resolved all 6 TypeScript errors across `employees`, `expenses`, `gst`, `health`, and `tax` pages, removed blocking Google Fonts network fetch from `layout.tsx`, and updated `src/lib/api.ts` to omit `Content-Type: application/json` on bodyless GET requests and support automatic token refresh on 401.
+
+## Remaining Production Considerations
+- **Live External Providers:** Live Gemini LLM generation (`LLM_API_KEY`) and Yahoo Finance market-data calls require valid runtime keys and external network access; they were not invoked against external APIs in offline test runs.
+- **Invoice Delay ML Activation:** The shipped artifact (`backend/app/ml/artifacts/invoice_delay_synthetic.joblib`) is trained on 900 synthetic B2B invoices (`training_source: "synthetic"`, `production_activated: false`) and serves only as a clearly labeled preview until an organization trains on >= 20 real paid invoices.
+- **Legacy Frontend Lint Debt:** Pre-existing pages outside the modified/new files still contain `@typescript-eslint/no-explicit-any` findings; all new pages (`individual/security`, `individual/twin`, `app/layout.tsx`) pass ESLint with 0 errors and 0 warnings, and full TypeScript + Next.js production build passes across all 43 routes.

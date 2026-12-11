@@ -9,10 +9,19 @@ from app.individual.expenses.schemas import (
 )
 from app.ml.expense_classifier.classifier import ExpenseClassifier
 from app.ml.expense_anomaly.detector import AnomalyDetector
+from app.ml.recurring.detector import detect_recurring_expenses
 from app.utils.exceptions import not_found, bad_request
+from pydantic import BaseModel
 
 router = APIRouter(prefix="/expenses", tags=["Individual - Expenses"])
 classifier = ExpenseClassifier()
+anomaly_detector = AnomalyDetector()
+
+
+class ClassifyFeedbackRequest(BaseModel):
+    text: str
+    corrected_category: str
+    expense_id: Optional[str] = None
 
 
 @router.get("/")
@@ -132,9 +141,86 @@ async def delete_expense(
 
 
 @router.post("/classify")
-async def classify_expense(request: ClassifyExpenseRequest):
-    result = classifier.classify(request.text)
-    return result
+async def classify_expense(
+    request: ClassifyExpenseRequest,
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    feedback_rows = [
+        doc async for doc in db.expense_classifier_feedback.find(
+            {"user_id": current_user["_id"]}
+        ).sort("created_at", -1).limit(200)
+    ]
+    if feedback_rows:
+        local_clf = ExpenseClassifier()
+        local_clf.fit_with_feedback(feedback_rows)
+        return local_clf.classify(request.text)
+    return classifier.classify(request.text)
+
+
+@router.post("/classify/feedback")
+async def submit_classify_feedback(
+    request: ClassifyFeedbackRequest,
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Record a user category correction so the TF-IDF classifier learns from it."""
+    cat = request.corrected_category.strip().upper()
+    valid_cats = {"FOOD", "TRAVEL", "SHOPPING", "BILLS", "RENT", "EMI", "MEDICAL", "EDUCATION", "ENTERTAINMENT", "INVESTMENT", "OTHER"}
+    if cat not in valid_cats:
+        raise bad_request(f"Invalid category: {cat}")
+
+    now = datetime.utcnow()
+    await db.expense_classifier_feedback.insert_one({
+        "user_id": current_user["_id"],
+        "text": request.text.strip(),
+        "category": cat,
+        "expense_id": request.expense_id,
+        "created_at": now,
+    })
+
+    if request.expense_id and ObjectId.is_valid(request.expense_id):
+        await db.expenses.update_one(
+            {"_id": ObjectId(request.expense_id), "user_id": current_user["_id"]},
+            {"$set": {"category": cat, "ml_category_confidence": 1.0, "updated_at": now}},
+        )
+
+    feedback_rows = [
+        doc async for doc in db.expense_classifier_feedback.find(
+            {"user_id": current_user["_id"]}
+        ).sort("created_at", -1).limit(200)
+    ]
+    local_clf = ExpenseClassifier()
+    fit_stats = local_clf.fit_with_feedback(feedback_rows)
+    re_pred = local_clf.classify(request.text)
+
+    return {
+        "message": "Feedback recorded and classifier updated",
+        "updated_prediction": re_pred,
+        "training_stats": fit_stats,
+    }
+
+
+@router.get("/classifier/info")
+async def get_classifier_info(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    feedback_count = await db.expense_classifier_feedback.count_documents({"user_id": current_user["_id"]})
+    info = classifier.get_model_info()
+    info["user_feedback_count"] = feedback_count
+    return info
+
+
+@router.get("/recurring")
+async def get_recurring_expenses(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Detect recurring bills, subscriptions, and upcoming 30-day commitments."""
+    cursor = db.expenses.find({"user_id": current_user["_id"]}).sort("date", 1).limit(500)
+    items = [doc async for doc in cursor]
+    return detect_recurring_expenses(items)
 
 
 @router.get("/analytics")
@@ -211,25 +297,24 @@ async def get_anomalies(
 
 
 async def _check_anomaly(amount: float, category: str, user_id: str, db) -> dict:
-    """Check if expense amount is anomalous based on historical average for that category."""
+    """Check if expense amount is anomalous using Isolation Forest + robust MAD."""
     from datetime import timedelta
-    three_months_ago = datetime.utcnow() - timedelta(days=90)
-    pipeline = [
-        {"$match": {"user_id": user_id, "category": category, "date": {"$gte": three_months_ago}}},
-        {"$group": {"_id": None, "avg": {"$avg": "$amount"}, "std": {"$stdDevPop": "$amount"}, "count": {"$sum": 1}}},
-    ]
-    result = [doc async for doc in db.expenses.aggregate(pipeline)]
-    if not result or result[0]["count"] < 3:
+    import numpy as np
+    six_months_ago = datetime.utcnow() - timedelta(days=180)
+    cursor = db.expenses.find(
+        {"user_id": user_id, "category": category, "date": {"$gte": six_months_ago}},
+        {"amount": 1},
+    ).limit(300)
+    amounts = [float(doc["amount"]) async for doc in cursor if float(doc.get("amount", 0) or 0) > 0]
+    if len(amounts) < 3:
         return {"is_anomaly": False}
 
-    stats = result[0]
-    avg = stats["avg"]
-    std = stats["std"] or avg * 0.3  # fallback: 30% of avg
-    threshold = avg + 2.5 * std
-
-    if amount > threshold:
-        return {
-            "is_anomaly": True,
-            "reason": f"This {category.lower()} expense (₹{amount:,.0f}) is significantly higher than your usual range (avg ₹{avg:,.0f}, std ₹{std:,.0f})",
-        }
-    return {"is_anomaly": False}
+    arr = np.asarray(amounts, dtype=float)
+    return anomaly_detector.detect(
+        amount=amount,
+        category=category,
+        historical_avg=float(np.mean(arr)),
+        historical_std=float(np.std(arr)),
+        sample_count=len(amounts),
+        historical_amounts=amounts,
+    )

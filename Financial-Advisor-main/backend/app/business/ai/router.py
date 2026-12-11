@@ -66,8 +66,19 @@ async def get_messages(
     ctx: OrgContext = Depends(require_org_member),
     db=Depends(get_db)
 ):
-    """Get all messages in a conversation."""
-    cursor = db.biz_ai_messages.find({"conversation_id": conversation_id}).sort("created_at", 1)
+    """Get all messages in a conversation (enforces organization ownership)."""
+    from app.utils.exceptions import bad_request, not_found
+    if not ObjectId.is_valid(conversation_id):
+        raise bad_request("Invalid conversation ID")
+    conv = await db.biz_ai_conversations.find_one(
+        {"_id": ObjectId(conversation_id), "org_id": ctx.org_id}
+    )
+    if not conv:
+        raise not_found("Conversation")
+
+    cursor = db.biz_ai_messages.find(
+        {"conversation_id": conversation_id, "$or": [{"org_id": ctx.org_id}, {"org_id": {"$exists": False}}]}
+    ).sort("created_at", 1)
     messages = []
     async for doc in cursor:
         doc["id"] = str(doc.pop("_id"))
@@ -85,10 +96,20 @@ async def send_message(
     Send a message to the AI CFO. Uses Gemini tool calling.
     Returns a streaming Server-Sent Events (SSE) response.
     """
+    from app.utils.exceptions import bad_request, not_found
+    if not ObjectId.is_valid(conversation_id):
+        raise bad_request("Invalid conversation ID")
+    conv = await db.biz_ai_conversations.find_one(
+        {"_id": ObjectId(conversation_id), "org_id": ctx.org_id}
+    )
+    if not conv:
+        raise not_found("Conversation")
+
     # 1. Save user message
     now = datetime.utcnow()
     await db.biz_ai_messages.insert_one({
         "conversation_id": conversation_id,
+        "org_id": ctx.org_id,
         "role": "user",
         "content": request.message,
         "created_at": now
@@ -99,7 +120,7 @@ async def send_message(
     if count <= 2:
         title = request.message[:50] + ("..." if len(request.message) > 50 else "")
         await db.biz_ai_conversations.update_one(
-            {"_id": ObjectId(conversation_id)},
+            {"_id": ObjectId(conversation_id), "org_id": ctx.org_id},
             {"$set": {"title": title, "updated_at": now}}
         )
 
@@ -165,6 +186,7 @@ async def send_message(
             # Save the final assistant message to DB
             await db.biz_ai_messages.insert_one({
                 "conversation_id": conversation_id,
+                "org_id": ctx.org_id,
                 "role": "model",
                 "content": full_response,
                 "created_at": datetime.utcnow()

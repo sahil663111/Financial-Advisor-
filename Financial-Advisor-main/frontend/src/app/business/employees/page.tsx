@@ -53,10 +53,10 @@ function SalaryPreview({ form }: { form: typeof EMPTY_FORM }) {
       <div className="grid grid-cols-2 gap-x-6 gap-y-1.5">
         {[
           ['Basic', basic], ['HRA', hra], ['Special Allowance', special], ['Other Allowances', other],
-        ].map(([label, val]) => val > 0 ? (
-          <div key={label as string} className="flex justify-between">
+        ].map(([label, val]) => Number(val) > 0 ? (
+          <div key={String(label)} className="flex justify-between">
             <span className="text-slate-500">{label}</span>
-            <span className="text-slate-200 font-mono">{formatINR(val as number)}</span>
+            <span className="text-slate-200 font-mono">{formatINR(Number(val))}</span>
           </div>
         ) : null)}
         <div className="flex justify-between col-span-2 border-t border-slate-700 pt-1.5">

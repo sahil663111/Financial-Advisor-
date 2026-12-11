@@ -47,14 +47,16 @@ def _calculate_items(items: list[dict]) -> dict:
         taxable = round(qty * price * (1 - disc / 100), 2)
         gst_amt = round(taxable * gst_rate / 100, 2)
         line_total = round(taxable + gst_amt, 2)
+        cgst = round(gst_amt / 2, 2) if gst_type == "CGST_SGST" else 0.0
+        sgst = round(gst_amt - cgst, 2) if gst_type == "CGST_SGST" else 0.0
 
         enriched.append({
             **item,
             "taxable_amount": taxable,
             "gst_amount": gst_amt,
             "line_total": line_total,
-            "cgst": round(gst_amt / 2, 2) if gst_type == "CGST_SGST" else 0.0,
-            "sgst": round(gst_amt / 2, 2) if gst_type == "CGST_SGST" else 0.0,
+            "cgst": cgst,
+            "sgst": sgst,
             "igst": gst_amt if gst_type == "IGST" else 0.0,
         })
         subtotal += taxable
@@ -227,15 +229,15 @@ async def cancel_invoice(org_id: str, invoice_id: str, user_id: str,
     doc = await db.biz_invoices.find_one({"_id": ObjectId(invoice_id), "org_id": org_id})
     if not doc:
         raise not_found("Invoice")
-    if doc["status"] == "PAID":
-        raise bad_request("Cannot cancel a fully paid invoice")
+    if doc["status"] == "PAID" or doc.get("amount_paid", 0) > 0:
+        raise bad_request("Cannot cancel an invoice with recorded payments")
     if doc["status"] == "CANCELLED":
         raise bad_request("Invoice already cancelled")
 
     # Void the accounting entry if it exists
     if doc.get("journal_entry_id"):
+        from app.business.accounting.journal_service import void_journal_entry
         try:
-            from app.business.accounting.journal_service import void_journal_entry
             await void_journal_entry(
                 org_id=org_id,
                 entry_id=doc["journal_entry_id"],
@@ -244,8 +246,9 @@ async def cancel_invoice(org_id: str, invoice_id: str, user_id: str,
                 db=db,
                 request=request,
             )
-        except Exception:
-            pass  # Non-fatal
+        except Exception as e:
+            if "already voided" not in str(e).lower():
+                raise
 
     await db.biz_invoices.update_one(
         {"_id": ObjectId(invoice_id)},

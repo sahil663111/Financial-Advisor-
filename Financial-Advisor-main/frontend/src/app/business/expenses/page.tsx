@@ -368,7 +368,7 @@ function AnalyticsPanel({ analytics }: { analytics: any }) {
                 <YAxis tickFormatter={v => formatINR(v, true)} tick={{ fontSize: 11, fill: 'rgb(100,116,139)' }} width={64} />
                 <Tooltip
                   contentStyle={{ background: 'rgb(15,23,42)', border: '1px solid rgb(51,65,85)', borderRadius: 12 }}
-                  formatter={(v: number) => [formatINR(v), 'Expenses']}
+                  formatter={(v) => [formatINR(Number(v ?? 0)), 'Expenses']}
                 />
                 <Bar dataKey="total" fill="#6366f1" radius={[4, 4, 0, 0]} />
               </BarChart>
@@ -393,7 +393,7 @@ function AnalyticsPanel({ analytics }: { analytics: any }) {
                   </Pie>
                   <Tooltip
                     contentStyle={{ background: 'rgb(15,23,42)', border: '1px solid rgb(51,65,85)', borderRadius: 12 }}
-                    formatter={(v: number) => formatINR(v)}
+                    formatter={(v) => formatINR(Number(v ?? 0))}
                   />
                 </PieChart>
               </ResponsiveContainer>

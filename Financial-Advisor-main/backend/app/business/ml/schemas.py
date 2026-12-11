@@ -12,11 +12,13 @@ class ForecastDataPoint(BaseModel):
 
 
 class ForecastResponse(BaseModel):
+    model_config = {"protected_namespaces": ()}
     revenue_forecast: List[ForecastDataPoint]
     expense_forecast: List[ForecastDataPoint]
     net_cash_forecast: List[ForecastDataPoint]
     currency: str = "INR"
     last_updated: datetime
+    model_metadata: Optional[dict] = None
 
 
 class AnomalyResponse(BaseModel):
@@ -63,3 +65,28 @@ class HealthScoreResponse(BaseModel):
     status: str
     components: List[HealthMetricComponent]
     last_updated: datetime
+
+
+class StressTestRequest(BaseModel):
+    revenue_shock_pct: float = -20.0
+    expense_shock_pct: float = 10.0
+    invoice_delay_shock_days: int = 21
+    extra_monthly_payroll: float = 0.0
+    horizon_months: int = Field(default=3, ge=1, le=12)
+
+
+class ReconciliationTransactionInput(BaseModel):
+    transaction_id: Optional[str] = None
+    date: datetime
+    amount: float
+    description: str
+    direction: str = "CREDIT"  # CREDIT (inflow) or DEBIT (outflow)
+
+
+class ReconciliationFeedbackRequest(BaseModel):
+    transaction_description: str
+    transaction_amount: float
+    candidate_type: str  # INVOICE | BILL | JOURNAL
+    candidate_id: str
+    candidate_label: str
+    accepted: bool

@@ -6,6 +6,7 @@ from app.utils.security import hash_password
 
 client = None
 db = None
+is_mock_db = False
 
 
 async def seed_local_demo_user():
@@ -42,18 +43,26 @@ async def seed_local_demo_user():
 
 
 async def connect_to_mongodb():
-    global client, db
+    global client, db, is_mock_db
     try:
-        client = motor.motor_asyncio.AsyncIOMotorClient(settings.MONGODB_URI)
+        client = motor.motor_asyncio.AsyncIOMotorClient(
+            settings.MONGODB_URI,
+            serverSelectionTimeoutMS=5000,
+        )
         db = client[settings.MONGODB_DB_NAME]
 
         await client.admin.command('ping')
+        is_mock_db = False
         print(f"Connected to MongoDB Atlas: {settings.MONGODB_DB_NAME}")
     except Exception as e:
+        if settings.ENVIRONMENT == "production":
+            print(f"CRITICAL: Failed to connect to MongoDB in production: {e}")
+            raise RuntimeError(f"Production database connection failed: {e}") from e
         print(f"Failed to connect to MongoDB: {e}")
         print("Falling back to in-memory MongoDB mock for local development.")
         client = AsyncMongoMockClient()
         db = client[settings.MONGODB_DB_NAME]
+        is_mock_db = True
 
     try:
         await create_indexes()
@@ -61,6 +70,8 @@ async def connect_to_mongodb():
             await seed_local_demo_user()
     except Exception as e:
         print(f"Failed to initialize MongoDB indexes: {e}")
+        if settings.ENVIRONMENT == "production":
+            raise
 
 
 async def close_mongodb_connection():
@@ -203,6 +214,15 @@ async def create_indexes():
     await db.biz_budgets.create_index([("org_id", 1), ("category", 1)], unique=True)
     await db.budget_items.create_index([("org_id", 1), ("budget_id", 1)])
     await db.budget_items.create_index([("org_id", 1), ("period", -1)])
+
+    # ── Security Sessions, ML Feedback & Financial Twin ───────────────────
+    await db.auth_sessions.create_index("session_id", unique=True)
+    await db.auth_sessions.create_index([("user_id", 1), ("is_revoked", 1), ("created_at", -1)])
+    await db.auth_sessions.create_index("expires_at")
+    await db.expense_classifier_feedback.create_index([("user_id", 1), ("created_at", -1)])
+    await db.reconciliation_feedback.create_index([("org_id", 1), ("created_at", -1)])
+    await db.twin_links.create_index([("user_id", 1), ("org_id", 1)], unique=True)
+    await db.decision_proposals.create_index([("user_id", 1), ("org_id", 1), ("status", 1)])
 
     print("📑 MongoDB indexes created")
 

@@ -3,6 +3,9 @@ from fastapi import APIRouter, Depends
 from app.auth.dependencies import get_current_user
 from app.database import get_db
 from app.individual.financial_health.router import compute_financial_health
+from app.individual.goals.router import _load_user_cashflow_history
+from app.ml.goal_model.simulator import compute_reverse_goal_plan
+from app.ml.recurring.detector import detect_recurring_expenses
 
 router = APIRouter(prefix="/dashboard", tags=["Individual - Dashboard"])
 
@@ -141,4 +144,44 @@ async def get_dashboard(
         "cashflow_chart": cashflow_chart,
         "goals_summary": goals_summary,
         "goals_count": len(goals),
+    }
+
+
+@router.get("/decision-intelligence")
+async def get_dashboard_decision_intelligence(
+    current_user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """
+    Evidence-backed Reverse Goal Planning & Recurring Obligation Intelligence
+    for the Individual Dashboard.
+    """
+    user_id = current_user["_id"]
+    inc_series, exp_series, cat_avg, counts = await _load_user_cashflow_history(user_id, db)
+
+    goals = [doc async for doc in db.financial_goals.find({"user_id": user_id, "is_active": True}).sort("target_date", 1)]
+    reverse_plans = []
+    for g in goals[:3]:
+        reverse_plans.append(
+            compute_reverse_goal_plan(
+                goal=g,
+                monthly_income_series=inc_series,
+                monthly_expense_series=exp_series,
+                category_monthly_avg=cat_avg,
+                evidence_counts=counts,
+            )
+        )
+
+    expense_docs = [doc async for doc in db.expenses.find({"user_id": user_id}).sort("date", 1).limit(500)]
+    recurring = detect_recurring_expenses(expense_docs)
+
+    return {
+        "reverse_plans": reverse_plans,
+        "recurring_obligations": recurring,
+        "evidence_summary": {
+            **counts,
+            "history_months": len(inc_series),
+            "category_monthly_averages": cat_avg,
+            "generated_at": datetime.utcnow().isoformat(),
+        },
     }

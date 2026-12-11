@@ -72,8 +72,15 @@ async def calculate_credit_risk(org_id: str, db) -> CreditRiskResponse:
             risk_factors.append(f"Slow collection of receivables ({rec_days} days) risks cash flow crunches.")
 
     # --- Feature 5: Runway ---
-    runway = metrics.get("runway_months", 0.0)
-    if runway >= 12.0:
+    runway = metrics.get("runway_months")
+    if runway is None:
+        cash_bal = float(metrics.get("cash_balance", 0.0) or 0.0)
+        if cash_bal > 0:
+            score += 75
+            positive_factors.append(
+                f"Positive operating cash flow with zero net burn over the last 3 months (Cash: ₹{cash_bal:,.0f})."
+            )
+    elif runway >= 12.0:
         score += 100
         positive_factors.append(f"Very strong cash runway ({runway} months) provides significant operational safety.")
     elif runway >= 6.0:
@@ -81,6 +88,9 @@ async def calculate_credit_risk(org_id: str, db) -> CreditRiskResponse:
     elif runway > 0 and runway < 3.0:
         score -= 100
         risk_factors.append(f"Critically short cash runway ({runway} months) indicates high default risk.")
+    elif runway <= 0:
+        score -= 100
+        risk_factors.append("Zero cash runway detected with ongoing burn.")
 
     # Normalize score to 0 - 1000
     score = max(0, min(1000, score))

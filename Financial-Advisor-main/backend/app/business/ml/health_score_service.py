@@ -23,7 +23,7 @@ async def calculate_health_score(org_id: str, db) -> HealthScoreResponse:
     components: List[HealthMetricComponent] = []
 
     # 1. Profitability (Net Profit Margin)
-    margin = get_val("net_profit_margin")
+    margin = get_val("net_margin")
     prof_score = 50
     prof_status = "Fair"
     prof_impact = "Neutral"
@@ -96,7 +96,10 @@ async def calculate_health_score(org_id: str, db) -> HealthScoreResponse:
     runway_score = 50
     runway_status = "Fair"
     runway_impact = "Neutral"
-    if runway is not None:
+    if runway is None:
+        if float(metrics.get("cash_balance", 0) or 0) > 0:
+            runway_score = 95; runway_status = "Excellent"; runway_impact = "Positive"
+    elif runway is not None:
         if runway > 12:
             runway_score = 100; runway_status = "Excellent"; runway_impact = "Positive"
         elif runway >= 6:
