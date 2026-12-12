@@ -3,17 +3,32 @@
 import { useEffect, useState, useCallback } from 'react';
 import { businessOrg as orgApi, businessBudgets } from '@/lib/api';
 import { formatINR } from '@/lib/utils';
-import { Plus, Trash2, AlertCircle, Wallet, PieChart, X } from 'lucide-react';
+import { Plus, Trash2, AlertCircle, PieChart, X } from 'lucide-react';
+
+interface OrgOption {
+  id?: string;
+  _id?: string;
+}
+
+interface BizBudgetItem {
+  id?: string;
+  _id?: string;
+  category: string;
+  amount: number;
+  period: string;
+  current_spend: number;
+  utilization_pct: number;
+}
 
 const CATEGORIES = [
   'TRAVEL', 'MARKETING', 'PAYROLL', 'SOFTWARE', 'RENT',
   'OFFICE_SUPPLIES', 'UTILITIES', 'PROFESSIONAL_FEES',
-  'MARKETING', 'MEALS', 'INSURANCE', 'OTHER',
+  'INTERNET', 'MEALS', 'INSURANCE', 'OTHER',
 ];
 
 export default function BusinessBudgetsPage() {
   const [orgId, setOrgId]     = useState<string | null>(null);
-  const [budgets, setBudgets] = useState<any[]>([]);
+  const [budgets, setBudgets] = useState<BizBudgetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [category, setCategory] = useState(CATEGORIES[0]);
@@ -22,8 +37,9 @@ export default function BusinessBudgetsPage() {
   const [error, setError]     = useState('');
 
   useEffect(() => {
-    orgApi.listOrganizations().then((orgs: any) => {
-      if (orgs?.length) setOrgId(orgs[0].id || orgs[0]._id);
+    orgApi.listOrganizations().then((orgs) => {
+      const list = Array.isArray(orgs) ? (orgs as OrgOption[]) : [];
+      if (list.length) setOrgId(list[0].id || list[0]._id || null);
       else setLoading(false);
     }).catch(() => setLoading(false));
   }, []);
@@ -32,13 +48,28 @@ export default function BusinessBudgetsPage() {
     if (!orgId) return;
     setLoading(true);
     try {
-      const data: any = await businessBudgets.getBudgets(orgId);
-      setBudgets(data || []);
+      const data = await businessBudgets.getBudgets(orgId);
+      setBudgets(Array.isArray(data) ? (data as BizBudgetItem[]) : []);
     } catch {}
     setLoading(false);
   }, [orgId]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!orgId) return;
+    let active = true;
+    businessBudgets
+      .getBudgets(orgId)
+      .then((data) => {
+        if (active) setBudgets(Array.isArray(data) ? (data as BizBudgetItem[]) : []);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [orgId]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,15 +84,15 @@ export default function BusinessBudgetsPage() {
       setShowForm(false);
       setAmount('');
       load();
-    } catch (err: any) {
-      setError(err.message || 'Failed to create budget');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to create budget');
     } finally { setSaving(false); }
   };
 
   const handleDelete = async (id: string) => {
     if (!orgId || !confirm('Delete this budget?')) return;
     try { await businessBudgets.deleteBudget(orgId, id); load(); }
-    catch (err: any) { alert(err.message); }
+    catch (err: unknown) { alert(err instanceof Error ? err.message : 'Delete failed'); }
   };
 
   if (!orgId && !loading) return (
@@ -74,9 +105,9 @@ export default function BusinessBudgetsPage() {
   );
 
   // Summary
-  const totalBudgeted = budgets.reduce((s: number, b: any) => s + (b.amount || 0), 0);
-  const totalSpent    = budgets.reduce((s: number, b: any) => s + (b.current_spend || 0), 0);
-  const overBudget    = budgets.filter((b: any) => (b.utilization_pct || 0) >= 100).length;
+  const totalBudgeted = budgets.reduce((s: number, b: BizBudgetItem) => s + (b.amount || 0), 0);
+  const totalSpent    = budgets.reduce((s: number, b: BizBudgetItem) => s + (b.current_spend || 0), 0);
+  const overBudget    = budgets.filter((b: BizBudgetItem) => (b.utilization_pct || 0) >= 100).length;
 
   return (
     <div className="p-6 md:p-8 max-w-5xl mx-auto space-y-6">
@@ -129,7 +160,7 @@ export default function BusinessBudgetsPage() {
             <div>
               <label className="input-label">Category</label>
               <select className="select w-44" value={category} onChange={e => setCategory(e.target.value)}>
-                {CATEGORIES.map(c => <option key={c}>{c.replace(/_/g, ' ')}</option>)}
+                {CATEGORIES.map(c => <option key={c} value={c}>{c.replace(/_/g, ' ')}</option>)}
               </select>
             </div>
             <div>
@@ -165,14 +196,15 @@ export default function BusinessBudgetsPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {budgets.map((budget: any) => {
+          {budgets.map((budget: BizBudgetItem) => {
+            const bid       = budget.id || budget._id || budget.category;
             const util      = budget.utilization_pct || 0;
             const remaining = Math.max(0, budget.amount - budget.current_spend);
             const barColor  = util >= 100 ? 'bg-red-500' : util >= 80 ? 'bg-amber-500' : 'bg-emerald-500';
             const textColor = util >= 100 ? 'text-red-400' : util >= 80 ? 'text-amber-400' : 'text-emerald-400';
 
             return (
-              <div key={budget.id || budget._id}
+              <div key={bid}
                 className={`card group relative ${util >= 100 ? 'border-red-500/20' : ''}`}>
                 <div className="flex items-start justify-between mb-4">
                   <div>
@@ -181,7 +213,7 @@ export default function BusinessBudgetsPage() {
                   </div>
                   <div className="flex items-center gap-1">
                     {util >= 100 && <AlertCircle size={16} className="text-red-400" />}
-                    <button onClick={() => handleDelete(budget.id || budget._id)}
+                    <button onClick={() => handleDelete(bid)}
                       className="btn-ghost p-1 text-slate-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity">
                       <Trash2 size={14} />
                     </button>

@@ -25,36 +25,39 @@ async def create_budget(
     db=Depends(get_db)
 ):
     """Create a new budget limit for a category."""
-    # Check if budget for category already exists
+    cat = request.category.strip().upper()
     existing = await db.biz_budgets.find_one({
-        "org_id": ctx.org_id, 
-        "category": request.category
+        "org_id": ctx.org_id,
+        "category": cat,
     })
     if existing:
         raise HTTPException(status_code=400, detail="Budget for this category already exists")
-        
+
     doc = {
         "org_id": ctx.org_id,
-        "category": request.category,
+        "category": cat,
         "amount": request.amount,
         "period": request.period,
         "created_at": datetime.utcnow(),
-        "updated_at": datetime.utcnow()
+        "updated_at": datetime.utcnow(),
     }
-    
+
     res = await db.biz_budgets.insert_one(doc)
-    
-    # We must run get_budgets_with_spend to return the fully formed response, 
-    # but since it's just one, we can just fake the 0 spend for now
+    created_id = str(res.inserted_id)
+    all_budgets = await get_budgets_with_spend(ctx.org_id, db)
+    matched = next((b for b in all_budgets if b["id"] == created_id), None)
+    if matched:
+        return BudgetResponse(**matched)
+
     return BudgetResponse(
-        id=str(res.inserted_id),
-        category=request.category,
+        id=created_id,
+        category=cat,
         amount=request.amount,
         period=request.period,
         current_spend=0.0,
         utilization_pct=0.0,
         created_at=doc["created_at"],
-        updated_at=doc["updated_at"]
+        updated_at=doc["updated_at"],
     )
 
 @router.delete("/organizations/{org_id}/budgets/{budget_id}")

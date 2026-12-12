@@ -2,47 +2,72 @@ from datetime import datetime
 from typing import List, Dict, Any
 from bson import ObjectId
 
+def _period_start(now: datetime, period: str) -> datetime:
+    p = (period or "MONTHLY").upper()
+    if p == "YEARLY":
+        return now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    if p == "QUARTERLY":
+        q_month = ((now.month - 1) // 3) * 3 + 1
+        return now.replace(month=q_month, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
 async def get_budgets_with_spend(org_id: str, db) -> List[Dict[str, Any]]:
     """
-    Fetches all budgets for an organization and calculates the current spend
-    for the current month based on the expenses collection.
+    Fetches all budgets for an organization and calculates current period spend
+    from approved business expenses (`biz_expenses`) and payroll runs (`payroll_runs`).
     """
     now = datetime.utcnow()
-    # Simple monthly budget assumption for v1
-    start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     cursor = db.biz_budgets.find({"org_id": org_id})
     budgets = []
-    
+
     async for budget in cursor:
-        cat = budget.get("category", "")
-        # Calculate spend from expenses
-        # Matching approved expenses in the current month
+        cat = str(budget.get("category", "")).upper()
+        period = str(budget.get("period", "MONTHLY")).upper()
+        start_of_period = _period_start(now, period)
+
         pipeline = [
             {
                 "$match": {
                     "org_id": org_id,
                     "category": cat,
-                    "status": "APPROVED",
-                    "date": {"$gte": start_of_month}
+                    "$or": [
+                        {"approval_status": "APPROVED"},
+                        {"approval_status": {"$exists": False}, "status": "APPROVED"},
+                    ],
+                    "date": {"$gte": start_of_period},
                 }
             },
             {
                 "$group": {
                     "_id": None,
-                    "total": {"$sum": "$amount"}
+                    "total": {"$sum": "$amount"},
                 }
-            }
+            },
         ]
-        
-        spend_cursor = db.expenses.aggregate(pipeline)
-        spend_results = [doc async for doc in spend_cursor]
-        current_spend = spend_results[0]["total"] if spend_results else 0.0
-        
-        budget_amount = budget.get("amount", 1.0)
-        utilization = (current_spend / budget_amount) * 100 if budget_amount > 0 else 0
 
-        # Check for alerts (Only trigger if we haven't alerted recently - simple logic)
+        spend_cursor = db.biz_expenses.aggregate(pipeline)
+        spend_results = [doc async for doc in spend_cursor]
+        current_spend = float(spend_results[0]["total"]) if spend_results else 0.0
+
+        # Include approved/paid payroll runs matching the target period
+        if cat == "PAYROLL":
+            q_month = ((now.month - 1) // 3) * 3 + 1
+            if period == "MONTHLY":
+                pr_query = {"org_id": org_id, "status": {"$in": ["APPROVED", "PAID"]}, "period_year": now.year, "period_month": now.month}
+            elif period == "QUARTERLY":
+                pr_query = {"org_id": org_id, "status": {"$in": ["APPROVED", "PAID"]}, "period_year": now.year, "period_month": {"$gte": q_month, "$lte": now.month}}
+            else:
+                pr_query = {"org_id": org_id, "status": {"$in": ["APPROVED", "PAID"]}, "period_year": now.year}
+            async for pr in db.payroll_runs.find(pr_query):
+                totals = pr.get("totals") or {}
+                current_spend += float(totals.get("employer_cost") or totals.get("gross") or 0.0)
+
+        current_spend = round(current_spend, 2)
+        budget_amount = float(budget.get("amount", 1.0) or 1.0)
+        utilization = round((current_spend / budget_amount) * 100.0, 2) if budget_amount > 0 else 0.0
+
         if utilization >= 100:
             await trigger_budget_alert(org_id, cat, "EXCEEDED", db)
         elif utilization >= 80:
@@ -52,11 +77,11 @@ async def get_budgets_with_spend(org_id: str, db) -> List[Dict[str, Any]]:
             "id": str(budget["_id"]),
             "category": cat,
             "amount": budget_amount,
-            "period": budget.get("period", "MONTHLY"),
+            "period": period,
             "current_spend": current_spend,
-            "utilization_pct": min(utilization, 1000), # cap at 1000% just in case
-            "created_at": budget.get("created_at"),
-            "updated_at": budget.get("updated_at"),
+            "utilization_pct": min(utilization, 1000.0),
+            "created_at": budget.get("created_at") or now,
+            "updated_at": budget.get("updated_at") or now,
         })
 
     return budgets

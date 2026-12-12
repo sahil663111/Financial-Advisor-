@@ -699,3 +699,38 @@ class TestComprehensiveSuite(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(mon_res.status_code, 200, mon_res.text)
         self.assertIn("invoice_delay_model", mon_res.json())
+
+        # 9. Business Budget Planner aggregates approved biz_expenses (not personal expenses)
+        from datetime import datetime as _dt
+        await self.db.biz_expenses.insert_many([
+            {
+                "org_id": org_id,
+                "date": _dt.utcnow(),
+                "category": "MARKETING",
+                "amount": 25000.0,
+                "approval_status": "APPROVED",
+                "description": "Google Ads",
+            },
+            {
+                "org_id": org_id,
+                "date": _dt.utcnow(),
+                "category": "MARKETING",
+                "amount": 9000.0,
+                "approval_status": "PENDING_APPROVAL",
+                "description": "Unapproved Booth",
+            },
+        ])
+        bb_create = self.client.post(
+            f"/api/v1/business/organizations/{org_id}/budgets",
+            json={"category": "MARKETING", "amount": 50000.0, "period": "MONTHLY"},
+            headers=headers,
+        )
+        self.assertEqual(bb_create.status_code, 200, bb_create.text)
+        self.assertAlmostEqual(bb_create.json()["current_spend"], 25000.0)
+        bb_list = self.client.get(
+            f"/api/v1/business/organizations/{org_id}/budgets",
+            headers=headers,
+        )
+        self.assertEqual(bb_list.status_code, 200, bb_list.text)
+        self.assertAlmostEqual(bb_list.json()[0]["current_spend"], 25000.0)
+        self.assertAlmostEqual(bb_list.json()[0]["utilization_pct"], 50.0)
