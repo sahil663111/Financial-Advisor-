@@ -87,6 +87,10 @@ export default function FinancialTwinPage() {
   const [revShock, setRevShock] = useState('0');
   const [delayShock, setDelayShock] = useState('0');
   const [personalShock, setPersonalShock] = useState('0');
+  const [lastSimSig, setLastSimSig] = useState('');
+
+  const currentSig = `${selectedOrgId}|${withdrawal}|${newHire}|${goalId}|${revShock}|${delayShock}|${personalShock}`;
+  const isDirty = Boolean(simResult && lastSimSig && lastSimSig !== currentSig);
 
   const loadContext = async () => {
     setLoading(true);
@@ -140,8 +144,28 @@ export default function FinancialTwinPage() {
         setLinks(linkList);
         setGoals(goalList);
         setProposals(propList);
-        if (orgList.length > 0) setSelectedOrgId(orgList[0].id || orgList[0]._id || '');
-        if (goalList.length > 0) setGoalId(goalList[0]._id);
+        const initOrg = orgList.length > 0 ? (orgList[0].id || orgList[0]._id || '') : '';
+        const initGoal = goalList.length > 0 ? goalList[0]._id : '';
+        if (initOrg) setSelectedOrgId(initOrg);
+        if (initGoal) setGoalId(initGoal);
+        const isLinked = Boolean(initOrg && linkList.some((l) => l.org_id === initOrg && l.is_active));
+        if (isLinked) {
+          twinApi.simulate({
+            org_id: initOrg,
+            proposed_owner_withdrawal_monthly: 50000,
+            proposed_new_hire_monthly: 0,
+            personal_goal_id: initGoal || undefined,
+            revenue_shock_pct: 0,
+            invoice_delay_extra_days: 0,
+            personal_expense_shock_monthly: 0,
+            horizon_months: 6,
+            create_proposals: false,
+          }).then((res) => {
+            if (!active) return;
+            setSimResult(res as TwinSimulationResult);
+            setLastSimSig(`${initOrg}|50000|0|${initGoal}|0|0|0`);
+          }).catch(() => {});
+        }
       })
       .catch((e) => {
         if (active) setError(e instanceof Error ? e.message : 'Failed to load Financial Twin context');
@@ -193,6 +217,7 @@ export default function FinancialTwinPage() {
         create_proposals: true,
       })) as TwinSimulationResult;
       setSimResult(res);
+      setLastSimSig(`${selectedOrgId}|${withdrawal}|${newHire}|${goalId}|${revShock}|${delayShock}|${personalShock}`);
       const updatedProps = await twinApi.listProposals(selectedOrgId);
       setProposals(Array.isArray(updatedProps) ? (updatedProps as ProposalItem[]) : []);
     } catch (e) {
@@ -261,7 +286,10 @@ export default function FinancialTwinPage() {
               <>
                 <select
                   value={selectedOrgId}
-                  onChange={(e) => setSelectedOrgId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedOrgId(e.target.value);
+                    setSimResult(null);
+                  }}
                   className="input text-sm py-2"
                 >
                   {orgs.map((o) => {
@@ -343,7 +371,16 @@ export default function FinancialTwinPage() {
           </div>
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          {isDirty ? (
+            <span className="text-xs text-amber-300">
+              Parameters updated — click Run Financial Twin Simulation to refresh results.
+            </span>
+          ) : (
+            <span className="text-xs text-slate-500">
+              Adjust any parameter above and run to compare scenarios.
+            </span>
+          )}
           <button
             onClick={() => void handleSimulate()}
             disabled={!activeLink || simulating}
@@ -395,15 +432,16 @@ export default function FinancialTwinPage() {
                 <ComposedChart data={simResult.timeline}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgb(51,65,85)" />
                   <XAxis dataKey="month_index" tickFormatter={(v) => `M${v}`} tick={{ fontSize: 11, fill: '#94a3b8' }} />
-                  <YAxis tickFormatter={(v) => formatINR(Number(v), true)} tick={{ fontSize: 11, fill: '#94a3b8' }} width={70} />
+                  <YAxis yAxisId="biz" tickFormatter={(v) => formatINR(Number(v), true)} tick={{ fontSize: 11, fill: '#94a3b8' }} width={72} />
+                  <YAxis yAxisId="personal" orientation="right" tickFormatter={(v) => formatINR(Number(v), true)} tick={{ fontSize: 11, fill: '#10b981' }} width={68} />
                   <Tooltip
                     contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 12 }}
                     formatter={(v) => formatINR(Number(v ?? 0))}
                   />
                   <Legend />
-                  <Line type="monotone" dataKey="business_ending_cash" name="Business Cash" stroke="#6366f1" strokeWidth={2} />
-                  <Line type="monotone" dataKey="personal_net_cumulative" name="Personal Cumulative Net" stroke="#10b981" strokeWidth={2} />
-                  <Bar dataKey="effective_owner_draw" name="Effective Owner Draw" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                  <Line yAxisId="biz" type="monotone" dataKey="business_ending_cash" name="Business Cash (L)" stroke="#6366f1" strokeWidth={2} />
+                  <Line yAxisId="personal" type="monotone" dataKey="personal_net_cumulative" name="Personal Net (R)" stroke="#10b981" strokeWidth={2} />
+                  <Bar yAxisId="personal" dataKey="effective_owner_draw" name="Owner Draw (R)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
                 </ComposedChart>
               </ResponsiveContainer>
             </div>

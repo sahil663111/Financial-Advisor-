@@ -512,6 +512,28 @@ class TestComprehensiveSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sim_data["timeline"]), 6)
         self.assertIsNotNone(sim_data["goal_impact"])
 
+        # Parameter sensitivity: hire + negative shock must alter buffer, safe draw, cash & verdict/timeline
+        stressed_res = self.client.post(
+            "/api/v1/twin/simulate",
+            json={
+                "org_id": org_id,
+                "proposed_owner_withdrawal_monthly": 180000.0,
+                "proposed_new_hire_monthly": 95000.0,
+                "revenue_shock_pct": -35.0,
+                "invoice_delay_extra_days": 20,
+                "personal_expense_shock_monthly": 40000.0,
+                "horizon_months": 6,
+                "create_proposals": False,
+            },
+            headers=headers,
+        )
+        self.assertEqual(stressed_res.status_code, 200, stressed_res.text)
+        stressed = stressed_res.json()
+        self.assertGreater(stressed["safety_buffer_required"], sim_data["safety_buffer_required"])
+        self.assertLess(stressed["business_min_projected_cash"], sim_data["business_min_projected_cash"])
+        self.assertLessEqual(stressed["safe_withdrawal_max"], sim_data["safe_withdrawal_max"])
+        self.assertNotEqual(stressed["timeline"], sim_data["timeline"])
+
         # Proposal approval workflow
         if sim_data["proposals"]:
             prop_id = sim_data["proposals"][0]["id"]
